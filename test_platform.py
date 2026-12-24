@@ -1,0 +1,452 @@
+"""تست پلتفرم: چندربات، جداسازی Tenant، پرداخت، سهمیه، هم‌زمانی، مجوزها، امنیت، Migration و بازیابی.
+بخش BotFlow هندلرهای واقعی python-telegram-bot را با یک Bot API ساختگی (بدون شبکه) اجرا می‌کند."""
+import asyncio, json, logging, os, sqlite3, tempfile, threading, time, unittest
+from contextlib import asynccontextmanager
+from unittest import mock
+
+import test_app as base  # متغیرهای محیطی و Reader ساختگی
+import sarfix_app as a
+import sarfix_bots as bots
+import sarfix_core as core
+import sarfix_platform as platform
+import reader_setup_bot as rs
+from telegram import Update
+from telegram.request import BaseRequest
+
+MB = 1024 ** 2
+
+
+def fresh():
+    return platform.Platform(os.path.join(tempfile.mkdtemp(), "t.db"))
+
+
+def fund(s, bot_id, uid, amount):
+    s.decide_topup(s.request_topup(bot_id, uid, amount, "ref"), True, 1)
+
+
+def plan(s, code="10g", price=1000, days=30, **fields):
+    s.set_plan(code, "price", price)
+    s.set_plan(code, "days", days)
+    s.set_plan(code, "active", 1)
+    for k, v in fields.items():
+        s.set_plan(code, k, v)
+    return s.plan(code)["id"]
+
+
+class Money(unittest.TestCase):
+    def setUp(self):
+        self.s = fresh()
+        self.pid = plan(self.s)
+
+    def test_topup_approved_once_and_ledger_immutable(self):
+        t = self.s.request_topup(0, 5, 500)
+        self.s.decide_topup(t, True, 1)
+        with self.assertRaises(core.UserError):
+            self.s.decide_topup(t, True, 1)
+        self.assertEqual(self.s.balance(0, 5), 500)
+        for sql in ("UPDATE ledger SET amount = 9999", "DELETE FROM ledger"):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.s.db.execute(sql)
+
+    def test_buy_is_idempotent_and_needs_funds(self):
+        with self.assertRaisesRegex(core.UserError, "موجودی"):
+            self.s.buy(0, 5, self.pid, "k0")
+        fund(self.s, 0, 5, 2000)
+        self.s.buy(0, 5, self.pid, "k1")
+        with self.assertRaisesRegex(core.UserError, "قبلاً"):
+            self.s.buy(0, 5, self.pid, "k1")
+        self.assertEqual(self.s.balance(0, 5), 1000)
+        with self.assertRaisesRegex(core.UserError, "قیمت تغییر"):
+            self.s.buy(0, 5, self.pid, "k2", expected=900)
+
+    def test_unpriced_plans_are_not_sold(self):
+        self.assertEqual([p["code"] for p in self.s.sellable_plans()], ["10g"])
+        with self.assertRaises(core.UserError):
+            self.s.buy(0, 5, self.s.plan("20g")["id"], "k")
+
+    def test_renew_extends_and_refund_reverses_everything(self):
+        self.s.set_setting("ref_levels", "10,5")
+        self.s.set_setting("cost_percent", "20")
+        bid = self.s.add_bot(100, 999, "child", "enc")
+        self.s.set_bot_price(bid, 100, "10g", 1500)
+        for uid, ref in ((1001, None), (1002, 1001), (1003, 1002)):
+            self.s.seen(bid, uid, ref)
+        fund(self.s, bid, 1003, 3000)
+        first = self.s.buy(bid, 1003, self.pid, "a", now=10 ** 9)
+        self.s.buy(bid, 1003, self.pid, "b", now=10 ** 9)
+        ends = [r["expires_at"] for r in self.s.active_subs(bid, 1003, now=10 ** 9)]
+        self.assertEqual(ends, [10 ** 9 + 30 * 86400, 10 ** 9 + 60 * 86400])
+        # قیمت ۱۵۰۰: سهم مالک ربات ۵۰۰، هزینه ۳۰۰، خالص ۷۰۰؛ دو خرید
+        earn = lambda u: self.s.balance(bid, u, "earnings")
+        self.assertEqual((earn(100), earn(1002), earn(1001)), (1000, 140, 70))
+        self.s.refund(first, 1)
+        self.assertEqual((earn(100), earn(1002), earn(1001), self.s.balance(bid, 1003)), (500, 70, 35, 1500))
+        self.assertEqual(len(self.s.active_subs(bid, 1003, now=10 ** 9)), 1)
+        with self.assertRaises(core.UserError):
+            self.s.refund(first, 1)
+
+    def test_referrer_rules(self):
+        self.s.seen(0, 1)
+        self.s.seen(0, 2, 2)       # خودش
+        self.s.seen(0, 3, 777)     # ناشناس
+        self.s.seen(0, 4, 1)
+        self.s.seen(0, 1, 4)       # کاربر قدیمی معرف نمی‌گیرد (حلقه نمی‌شود)
+        self.assertEqual({r["user_id"]: r["referrer_id"] for r in self.s.q("SELECT * FROM users")},
+                         {1: None, 2: None, 3: None, 4: 1})
+        with self.assertRaises(core.UserError):
+            self.s.set_setting("ref_levels", "60,50")
+
+    def test_discount_uses_and_markup_floor(self):
+        self.s.db.execute("INSERT INTO discounts (code, percent, max_uses) VALUES ('OFF', 50, 1)")
+        fund(self.s, 0, 5, 5000)
+        self.s.buy(0, 5, self.pid, "d1", code="OFF")
+        self.assertEqual(self.s.balance(0, 5), 4500)
+        with self.assertRaisesRegex(core.UserError, "تخفیف"):
+            self.s.buy(0, 5, self.pid, "d2", code="OFF")
+        bid = self.s.add_bot(100, 999, "child", "enc")
+        with self.assertRaisesRegex(core.UserError, "کمتر"):
+            self.s.set_bot_price(bid, 100, "10g", 999)
+
+    def test_withdrawal_cannot_exceed_and_reject_returns(self):
+        self.s.post(0, 5, "earnings", 100, "x", "x", "x")
+        with self.assertRaises(core.UserError):
+            self.s.request_withdrawal(0, 5, 101, "card")
+        w = self.s.request_withdrawal(0, 5, 100, "card")
+        with self.assertRaises(core.UserError):
+            self.s.request_withdrawal(0, 5, 1, "card")
+        self.s.decide_withdrawal(w, False, 1)
+        self.assertEqual(self.s.balance(0, 5, "earnings"), 100)
+        with self.assertRaises(core.UserError):
+            self.s.decide_withdrawal(w, True, 1)
+
+    def test_two_connections_cannot_double_spend(self):
+        path = os.path.join(tempfile.mkdtemp(), "c.db")
+        s = platform.Platform(path)
+        pid = plan(s)
+        fund(s, 0, 5, 1000)
+        results = []
+
+        def buy(key):
+            other = platform.Platform(path)
+            try:
+                other.buy(0, 5, pid, key)
+                results.append("ok")
+            except core.UserError:
+                results.append("no")
+
+        threads = [threading.Thread(target=buy, args=(f"t{i}",)) for i in range(8)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual((results.count("ok"), results.count("no"), s.balance(0, 5)), (1, 7, 0))
+
+
+class Tenancy(unittest.TestCase):
+    def setUp(self):
+        self.s = fresh()
+        self.b1 = self.s.add_bot(100, 901, "one", "enc1")
+        self.b2 = self.s.add_bot(200, 902, "two", "enc2")
+
+    def test_owner_cannot_touch_another_bot(self):
+        plan(self.s)
+        for call in (lambda: self.s.own_bot(self.b2, 100), lambda: self.s.set_bot(self.b2, 100, "welcome", "x"),
+                     lambda: self.s.set_bot_price(self.b2, 100, "10g", 5000)):
+            with self.assertRaises(core.UserError):
+                call()
+        with self.assertRaises(core.UserError):
+            self.s.add_bot(200, 901, "one", "enc")  # ربات ثبت‌شده را نمی‌شود تصاحب کرد
+
+    def test_wallet_subscription_history_are_per_bot(self):
+        pid = plan(self.s)
+        fund(self.s, self.b1, 5, 1000)
+        self.assertEqual((self.s.balance(self.b1, 5), self.s.balance(self.b2, 5)), (1000, 0))
+        with self.assertRaises(core.UserError):
+            self.s.buy(self.b2, 5, pid, "x")
+        self.s.buy(self.b1, 5, pid, "y")
+        self.assertEqual((len(self.s.active_subs(self.b1, 5)), len(self.s.active_subs(self.b2, 5))), (1, 0))
+        self.s.new_job(self.b1, 5, "d")
+        self.assertEqual(self.s.history(self.b2, 5), [])
+
+    def test_bot_limit_is_a_setting(self):
+        self.s.set_setting("max_bots_per_user", "1")
+        with self.assertRaisesRegex(core.UserError, "سقف"):
+            self.s.add_bot(100, 903, "three", "enc")
+
+    def test_grants_scope_and_revocation(self):
+        self.s.grant(55, self.b1, 1)
+        self.assertEqual((self.s.is_granted(55, self.b1), self.s.is_granted(55, self.b2),
+                          self.s.is_granted(55, 0), self.s.is_granted(56, self.b1)), (True, False, False, False))
+        lid = self.s.add_link("h", 5, "p", "f", 1, "private_source", 60, 2)
+        self.s.db.execute("UPDATE links SET chat_id = 55, bot_id = ? WHERE id = ?", (self.b1, lid))
+        self.s.ungrant(55, 1)
+        self.assertFalse(self.s.is_granted(55, self.b1))
+        self.assertEqual(self.s.claim_download("h", True)[1], "revoked")
+
+    def test_broadcast_targets(self):
+        for bid, uid in ((0, 1), (self.b1, 1), (self.b1, 2), (self.b2, 3)):
+            self.s.seen(bid, uid)
+        self.assertEqual(self.s.create_broadcast("all", "t")[1], 4)
+        self.assertEqual(self.s.create_broadcast(f"bot:{self.b1}", "t")[1], 2)
+        self.assertEqual(self.s.create_broadcast("owners", "t")[1], 2)
+        self.assertEqual(self.s.create_broadcast("subscribers", "t")[1], 0)
+        later = self.s.create_broadcast("all", "t", time.time() + 999)[0]
+        self.assertNotIn(later, {r["broadcast_id"] for r in self.s.due_deliveries(99)})
+        with self.assertRaises(core.UserError):
+            self.s.create_broadcast("x'; DROP TABLE users;--", "t")
+
+
+class Quota(unittest.TestCase):
+    def setUp(self):
+        self.s = fresh()
+
+    def test_free_allowance_is_not_multiplied_by_child_bots(self):
+        b = self.s.add_bot(100, 901, "one", "enc")
+        self.s.set_plan("free", "volume_bytes", 10 * MB)
+        self.s.begin_usage(0, 5, 8 * MB, a.CFG).commit(8 * MB)
+        with self.assertRaisesRegex(core.UserError, "سهمیه"):
+            self.s.begin_usage(b, 5, 8 * MB, a.CFG)
+
+    def test_free_count_and_file_limits(self):
+        self.s.set_plan("free", "max_downloads", 1)
+        self.s.set_plan("free", "max_file_bytes", MB)
+        with self.assertRaisesRegex(core.UserError, "سقف مجاز"):
+            self.s.begin_usage(0, 5, 2 * MB, a.CFG)
+        day = core.quota_day(time.time(), a.CFG.reset_hour, a.CFG.tz_min)
+        self.s.begin_usage(0, 5, 10, a.CFG, self.s.new_job(0, 5, day))
+        with self.assertRaisesRegex(core.UserError, "تعداد"):
+            self.s.begin_usage(0, 5, 10, a.CFG, self.s.new_job(0, 5, day))
+
+    def test_subscription_reserve_release_expiry_and_download_count(self):
+        pid = plan(self.s, max_downloads=2, concurrency=3, volume_bytes=10 * MB)
+        self.s.set_plan("free", "volume_bytes", 0)
+        fund(self.s, 0, 5, 1000)
+        self.s.buy(0, 5, pid, "k")
+        self.assertEqual(self.s.concurrency(0, 5), 3)
+        one, two = self.s.begin_usage(0, 5, 4 * MB, a.CFG), self.s.begin_usage(0, 5, 4 * MB, a.CFG)
+        with self.assertRaises(core.UserError):
+            self.s.begin_usage(0, 5, MB, a.CFG)        # سقف تعداد با رزروها
+        two.release()
+        one.commit(3 * MB)
+        sub = self.s.active_subs(0, 5)[0]
+        self.assertEqual((sub["used_bytes"], sub["reserved_bytes"], sub["downloads"]), (3 * MB, 0, 1))
+        with self.assertRaises(core.UserError):
+            self.s.begin_usage(0, 5, 8 * MB, a.CFG)    # بیش از حجم باقی‌مانده
+        self.s.db.execute("UPDATE subscriptions SET expires_at = 1")
+        with self.assertRaises(core.UserError):
+            self.s.begin_usage(0, 5, MB, a.CFG)
+
+
+class Recovery(unittest.TestCase):
+    def test_migrates_production_schema_keeping_links(self):
+        path = os.path.join(tempfile.mkdtemp(), "old.db")
+        old = core.Store(path)  # همان ساختاری که الان روی production است
+        old.add_link("h", 1, "p", "f", 10, "public_source", 3600, None)
+        old.reserve(1, "d", 5, 100)
+        old.db.close()
+        s = platform.Platform(path)
+        self.assertEqual(s.claim_download("h", True)[1], None)
+        self.assertEqual(s.remaining(1, "d", 100), 95)
+        self.assertEqual((s.get_link("h")["bot_id"], s.get_link("h")["chat_id"]), (0, None))
+        self.assertTrue(os.path.exists(path + ".before-v1"))
+        platform.Platform(path)  # اجرای دوباره بی‌اثر است
+
+    def test_backup_restores_money_and_keeps_n(self):
+        s, d = fresh(), tempfile.mkdtemp()
+        fund(s, 0, 5, 700)
+        for i in range(4):
+            open(os.path.join(d, f"sarfix-2000010{i}.db"), "w").close()
+        path = s.backup(d, keep=2)
+        self.assertEqual(platform.Platform(path).balance(0, 5), 700)
+        self.assertEqual(len(os.listdir(d)), 2)
+
+    def test_recover_releases_interrupted_jobs(self):
+        s = fresh()
+        job = s.new_job(0, 5, "d")
+        pid = plan(s)
+        fund(s, 0, 5, 1000)
+        s.buy(0, 5, pid, "k")
+        s.begin_usage(0, 5, MB, a.CFG, job)
+        s.recover(tempfile.mkdtemp())
+        self.assertEqual(s.history(0, 5)[0]["status"], "interrupted")
+        self.assertEqual(s.active_subs(0, 5)[0]["reserved_bytes"], 0)
+
+
+class FakeTelegram(BaseRequest):
+    """به‌جای api.telegram.org: هر درخواست ثبت و پاسخ ساختگی داده می‌شود."""
+    calls = []
+    http_version = "1.1"
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    @property
+    def read_timeout(self):
+        return 5
+
+    async def do_request(self, url, method, request_data=None, **kwargs):
+        token, _, name = url.split("/bot", 1)[1].partition("/")
+        params = request_data.parameters if request_data else {}
+        tg_id = int(token.split(":")[0])
+        FakeTelegram.calls.append((tg_id, name, params))
+        if name == "getMe":
+            result = {"id": tg_id, "is_bot": True, "first_name": "b", "username": f"bot{tg_id}"}
+        elif name in ("sendMessage", "editMessageText"):
+            result = {"message_id": len(FakeTelegram.calls), "date": int(time.time()),
+                      "chat": {"id": params.get("chat_id", 1), "type": "private"}, "text": params.get("text", "")}
+        elif name == "getUpdates":
+            await asyncio.sleep(0.05)
+            result = []
+        else:
+            result = True
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+
+CHILD_TOKEN = "222222:" + "A" * 35
+
+
+class BotFlow(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.patches = [mock.patch("telegram._bot.HTTPXRequest", FakeTelegram),
+                        mock.patch("telegram.ext._applicationbuilder.HTTPXRequest", FakeTelegram),
+                        mock.patch.object(rs, "BOT_TOKEN", "111111:" + "M" * 35)]
+        [p.start() for p in self.patches]
+        FakeTelegram.calls = []
+        store = fresh()
+        for module in (a, bots):
+            self.patches.append(mock.patch.object(module, "STORE", store))
+            self.patches[-1].start()
+        self.s = store
+        bots._hits.clear()
+        self.s.set_setting("open_public", "1")
+        self.mother = bots.build(rs.BOT_TOKEN, 0)
+        await self.mother.initialize()
+        bots.CHILDREN[0] = self.mother
+        self.n = 0
+
+    async def asyncTearDown(self):
+        for bot_id in [b for b in bots.CHILDREN if b]:
+            await bots.stop_child(bot_id)
+        bots.CHILDREN.clear()
+        await self.mother.shutdown()
+        [p.stop() for p in reversed(self.patches)]
+
+    async def say(self, application, uid, text):
+        self.n += 1
+        message = {"message_id": self.n, "date": int(time.time()), "text": text,
+                   "chat": {"id": uid, "type": "private"}, "from": {"id": uid, "is_bot": False, "first_name": "u"}}
+        if text.startswith("/"):
+            message["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
+        before = len(FakeTelegram.calls)
+        await application.process_update(Update.de_json({"update_id": self.n, "message": message}, application.bot))
+        return "\n".join(str(p.get("text", "")) for _, _, p in FakeTelegram.calls[before:])
+
+    async def test_create_child_bot_then_it_serves_isolated_tenant(self):
+        out = await self.say(self.mother, 100, f"/newbot {CHILD_TOKEN}")
+        self.assertIn("روشن است", out)
+        self.assertIn("deleteMessage", [c[1] for c in FakeTelegram.calls])
+        row = self.s.bot(1)
+        self.assertNotIn(CHILD_TOKEN, row["token_enc"])
+        self.assertEqual(rs.fernet.decrypt(row["token_enc"].encode()).decode(), CHILD_TOKEN)
+        child = bots.CHILDREN[1]
+        await self.say(child, 100, "/welcome سلام از ربات من")
+        self.assertIn("سلام از ربات من", await self.say(child, 5, "/start"))
+        self.assertNotIn("سلام از ربات من", await self.say(self.mother, 5, "/start"))
+        self.assertIn("حساب تو نیست", await self.say(child, 5, "/welcome هک"))
+        self.assertIn("حساب تو نیست", await self.say(self.mother, 5, "/welcome 1 هک"))
+        self.assertEqual(await self.say(child, 1, "/admin"), "")       # مدیریت فقط در ربات مادر
+        self.assertEqual(await self.say(self.mother, 5, "/admin"), "")  # و فقط مالک
+        self.assertIn("کاربران", await self.say(self.mother, 1, "/admin"))
+
+    async def test_download_through_child_bot_and_private_channel_permission(self):
+        await self.say(self.mother, 100, f"/newbot {CHILD_TOKEN}")
+        child = bots.CHILDREN[1]
+
+        @asynccontextmanager
+        async def reader(label=None):
+            yield base.Reader()
+
+        async def resolve(c, info):
+            return base.CHANNEL
+
+        with mock.patch.object(rs, "load", lambda: {"reader1": {}}), mock.patch.object(rs, "reader", reader), \
+                mock.patch.object(rs, "_resolve", resolve):
+            out = await self.say(child, 5, "https://t.me/name/5")
+            self.assertIn("/d/", out)
+            self.assertIn("تأیید نشده", await self.say(child, 5, "https://t.me/c/777/5"))
+            self.assertIn("تأیید نشده", await self.say(child, 1, "https://t.me/c/777/5"))  # مالک در ربات فرزند
+            await self.say(self.mother, 1, "/approve https://t.me/c/777/5 1")
+            self.assertIn("حداکثر 2 بار", await self.say(child, 5, "https://t.me/c/777/5"))
+            self.assertIn("تأیید نشده", await self.say(self.mother, 5, "https://t.me/c/777/5"))  # فقط ربات ۱
+        self.assertEqual(self.s.bot_stats(1)["downloads"], 2)
+        self.assertEqual([r["status"] for r in self.s.history(0, 5)], ["failed"])  # تاریخچه‌ی ربات‌ها جداست
+
+    async def test_cancel_releases_quota_and_only_by_requester(self):
+        started = asyncio.Event()
+
+        class Slow(base.Reader):
+            async def download_media(self, msg, file, progress_callback=None):
+                started.set()
+                await asyncio.sleep(30)
+
+        @asynccontextmanager
+        async def reader(label=None):
+            yield Slow()
+
+        async def resolve(c, info):
+            return base.CHANNEL
+
+        async def press(uid, job):
+            self.n += 1
+            data = {"update_id": self.n, "callback_query": {
+                "id": "1", "chat_instance": "1", "data": f"cancel:{job}",
+                "from": {"id": uid, "is_bot": False, "first_name": "u"}}}
+            await self.mother.process_update(Update.de_json(data, self.mother.bot))
+
+        with mock.patch.object(rs, "load", lambda: {"reader1": {}}), mock.patch.object(rs, "reader", reader), \
+                mock.patch.object(rs, "_resolve", resolve):
+            task = asyncio.create_task(self.say(self.mother, 5, "https://t.me/name/5"))
+            await asyncio.wait_for(started.wait(), 5)
+            self.assertIn("هم‌زمان", await self.say(self.mother, 5, "https://t.me/name/6"))
+            job = next(iter(bots.RUNNING))
+            await press(6, job)
+            self.assertIn(job, bots.RUNNING)
+            await press(5, job)
+            await asyncio.wait_for(task, 5)
+        self.assertEqual(self.s.history(0, 5)[0]["status"], "cancelled")
+        self.assertEqual(self.s.one("SELECT reserved_bytes + used_bytes s FROM quota")["s"], 0)
+
+    async def test_block_rate_limit_closed_platform_and_broadcast(self):
+        self.s.set_setting("rate_per_minute", "2")
+        await self.say(self.mother, 5, "/start")
+        await self.say(self.mother, 5, "/start")
+        self.assertIn("زیاد", await self.say(self.mother, 5, "/start"))
+        await self.say(self.mother, 1, "/block 6")
+        self.assertIn("مسدود", await self.say(self.mother, 6, "/start"))
+        self.s.set_setting("open_public", "0")
+        self.assertIn("باز نیست", await self.say(self.mother, 7, "/start"))
+        self.assertIn("برای 0 گیرنده", await self.say(self.mother, 1, "/broadcast agents سلام\nخط دوم"))
+        bid, _ = self.s.create_broadcast("bot:0", "خبر")
+        await bots.send_due()
+        self.assertTrue(any(p.get("chat_id") == 5 and p.get("text") == "خبر" for _, _, p in FakeTelegram.calls))
+
+    async def test_disabled_and_banned_bot(self):
+        await self.say(self.mother, 100, f"/newbot {CHILD_TOKEN}")
+        await self.say(self.mother, 1, "/ban 1")
+        self.assertNotIn(1, bots.CHILDREN)
+        self.assertFalse(await bots.start_child(1))
+        await self.say(self.mother, 1, "/unban 1")
+        self.assertIn(1, bots.CHILDREN)
+
+    def test_log_redaction(self):
+        record = logging.LogRecord("x", 40, "f", 1, "bad token %s", (CHILD_TOKEN,), None)
+        self.assertNotIn(CHILD_TOKEN, bots.Redact().format(record))
+
+
+if __name__ == "__main__":
+    logging.disable(logging.CRITICAL)
+    unittest.main(verbosity=1)

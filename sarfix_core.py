@@ -7,6 +7,10 @@ LINK = re.compile(r"(?:https?://)?t\.me/(?:(c)/(\d+)|([A-Za-z0-9_]{4,}))/(?:\d+/
 INVITE = re.compile(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)")
 
 
+class UserError(Exception):
+    """خطایی که متنش مستقیم به کاربر نشان داده می‌شود."""
+
+
 def parse_link(text):
     m = LINK.search(text or "")
     if not m:
