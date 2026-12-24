@@ -251,7 +251,10 @@ async def _resolve(c, info):
             if isinstance(e, Channel) and e.id == info["chat"] and not e.left:
                 return e
         raise NoAccess()
-    return await c.get_entity(info["chat"])
+    entity = await c.get_entity(info["chat"])
+    if not (getattr(entity, "username", None) or getattr(entity, "usernames", None)):
+        raise NoAccess()  # لینک عمومی فقط برای کانال عمومی؛ کانال خصوصی فقط با t.me/c و مجوز
+    return entity
 
 
 @owner_only

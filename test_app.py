@@ -206,6 +206,14 @@ class PrivateChannel(unittest.IsolatedAsyncioTestCase):
                 await self.fetch({"reader1": reader})
         self.assertEqual(self.used(), 0)
 
+    async def test_public_link_cannot_reach_private_channel(self):
+        class C:
+            async def get_entity(self, name):
+                return channel(9)  # بدون username
+
+        with self.assertRaises(rs.NoAccess):
+            await rs._resolve(C(), core.parse_link("https://t.me/name/1"))
+
     async def test_other_users_never_reach_reader(self):
         with self.assertRaises(a.UserError):
             await self.fetch({"reader1": Member(channel(5675326155))}, uid=2)

@@ -1,18 +1,17 @@
 # -*- coding: utf-8 -*-
 """SARFIX v0 — ربات مادر: لینک پیام تلگرام ← فایل با Reader ← لینک مستقیم موقت.
 اجرا: python sarfix_app.py   (جایگزین reader_setup_bot.py؛ دستورهای مالک آن را هم دارد)
+هندلرهای ربات (مادر و فرزند) در sarfix_bots.py و قواعد داده در sarfix_platform.py است.
 متغیرهای لازم: BOT_TOKEN OWNER_ID API_ID API_HASH TOKEN_ENCRYPTION_KEY PUBLIC_BASE_URL
 اختیاری: OPEN_TO_PUBLIC=1  ALLOWED_IDS=1,2  FREE_DAILY_BYTES  MAX_FILE_BYTES  PUBLIC_TTL_HOURS ..."""
-import os, re, time, asyncio, logging, secrets, shutil, hashlib, hmac
+import os, re, sys, time, asyncio, logging, secrets, shutil, hashlib, hmac
 from urllib.parse import quote
 from aiohttp import web
-from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup
-from telegram.ext import (ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler,
-                          ContextTypes, filters)
-from telethon.errors import FloodWaitError, ChannelPrivateError, UsernameNotOccupiedError, UsernameInvalidError
+from telethon.errors import ChannelPrivateError
 
 import reader_setup_bot as rs
 import sarfix_core as core
+import sarfix_platform as platform
 
 log = logging.getLogger("sarfix")
 GB = 1024 ** 3
@@ -39,9 +38,8 @@ class Cfg:
 
 CFG = Cfg()
 os.makedirs(CFG.files_dir, exist_ok=True)
-STORE = core.Store(os.path.join(CFG.data, "sarfix.db"))
+STORE = platform.Platform(os.path.join(CFG.data, "sarfix.db"))
 SEM = asyncio.Semaphore(CFG.max_concurrent)
-ACTIVE = set()
 _rr = {"i": 0}
 
 REASON_TEXT = {
@@ -51,8 +49,7 @@ REASON_TEXT = {
 }
 
 
-class UserError(Exception):
-    pass
+UserError = core.UserError
 
 
 def safe_name(name):
@@ -65,9 +62,12 @@ def pick_label(labels):
     return labels[_rr["i"]]
 
 
-async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None):
+async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None, bot_id=0, job_id=None):
     """منطق اصلی؛ همه‌ی وابستگی‌ها تزریق می‌شوند تا قابل تست باشد."""
-    if info["private"] and uid != rs.OWNER_ID:  # پیش از هر تماس Reader؛ وجود پیام هم لو نمی‌رود
+    # مالک فقط در ربات مادر دسترسی ویژه دارد (دارنده‌ی توکن ربات فرزند چت‌های آن را کنترل می‌کند)
+    is_owner = bot_id == 0 and uid == rs.OWNER_ID
+    granted = info["private"] and store.is_granted(info["chat"], bot_id)
+    if info["private"] and not (is_owner or granted):  # پیش از هر تماس Reader؛ وجود پیام هم لو نمی‌رود
         raise UserError(REASON_TEXT["private_not_authorized"])
     async with reader_cm() as c:
         ent = await resolve(c, info)
@@ -81,21 +81,16 @@ async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None)
             raise UserError("این پیام فایل ندارد (فقط متن است).")
         protected = bool(getattr(ent, "noforwards", False) or getattr(msg, "noforwards", False))
         ok, reason = core.decide_access(is_private=info["private"], protected=protected,
-                                        requester_id=uid, owner_id=rs.OWNER_ID, granted=False)
+                                        requester_id=uid, owner_id=rs.OWNER_ID if is_owner else None,
+                                        granted=granted)
         if not ok:
             raise UserError(REASON_TEXT[reason])
         size = msg.file.size or cfg.unknown_size
-        if size > cfg.max_file:
-            raise UserError(f"حجم فایل ({core.human_bytes(size)}) بیشتر از سقف مجاز ({core.human_bytes(cfg.max_file)}) است.")
+        if size > max(cfg.max_file, store.free_limits(cfg)[1], max((x["max_file_bytes"] or 0 for x in store.active_subs(bot_id, uid)), default=0)):
+            raise UserError(f"حجم فایل ({core.human_bytes(size)}) بیشتر از سقف مجاز است.")
         if size * 1.1 > shutil.disk_usage(cfg.files_dir).free:
             raise UserError("فضای سرور فعلاً کافی نیست؛ کمی بعد دوباره امتحان کن.")
-        now = time.time()
-        day = core.quota_day(now, cfg.reset_hour, cfg.tz_min)
-        if not store.reserve(uid, day, size, cfg.free_daily):
-            left = store.remaining(uid, day, cfg.free_daily)
-            hrs = core.seconds_to_reset(now, cfg.reset_hour, cfg.tz_min) // 3600
-            raise UserError(f"سهمیه‌ی امروزت کافی نیست. باقی‌مانده: {core.human_bytes(left)}؛ "
-                            f"حجم این فایل: {core.human_bytes(size)}. تمدید حدود {hrs} ساعت دیگر.")
+        usage = store.begin_usage(bot_id, uid, size, cfg, job_id)
         name = safe_name(msg.file.name or f"file_{msg.id}{msg.file.ext or ''}")
         path = os.path.join(cfg.files_dir, f"{secrets.token_hex(8)}_{name}")
         try:
@@ -103,20 +98,22 @@ async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None)
             path = await c.download_media(msg, file=path, progress_callback=progress) or path
             actual = os.path.getsize(path)
         except BaseException:
-            store.release(uid, day, size)
+            usage.release()
             if os.path.exists(path):
                 os.remove(path)
             raise
-        store.commit(uid, day, size, actual)
+        usage.commit(actual)
     token, th = core.make_token(cfg.secret)
     private = info["private"]
     ttl = cfg.private_ttl if private else cfg.public_ttl
     maxd = cfg.private_max if private else None
     lid = store.add_link(th, uid, path, name, actual, "private_source" if private else "public_source", ttl, maxd)
+    store.db.execute("UPDATE links SET bot_id = ?, chat_id = ? WHERE id = ?",
+                     (bot_id, info["chat"] if private else None, lid))
     return {"url": f"{cfg.base_url}/d/{token}", "link_id": lid, "size": actual, "ttl": ttl, "max": maxd, "name": name}
 
 
-async def process_with_readers(info, uid, labels, cfg, store, reader, resolve, progress=None):
+async def process_with_readers(info, uid, labels, cfg, store, reader, resolve, progress=None, **tenant):
     """کانال خصوصی: Readerها یکی‌یکی امتحان می‌شوند تا آن‌که عضو است پیدا شود."""
     first = labels.index(pick_label(labels))
     order = labels[first:] + labels[:first]
@@ -124,7 +121,7 @@ async def process_with_readers(info, uid, labels, cfg, store, reader, resolve, p
         order = order[:1]
     for i, label in enumerate(order):
         try:
-            return await process_link(info, uid, cfg, store, lambda: reader(label), resolve, progress)
+            return await process_link(info, uid, cfg, store, lambda: reader(label), resolve, progress, **tenant)
         except (rs.NoAccess, ChannelPrivateError):
             if i == len(order) - 1:
                 raise
@@ -134,108 +131,12 @@ def ttl_text(ttl):
     return f"{ttl // 3600} ساعت" if ttl >= 3600 else f"{ttl // 60} دقیقه"
 
 
-def allowed(uid):
-    return CFG.open_public or uid in CFG.allowed
-
-
-# ---------------- هندلرها ----------------
-HELP = ("👋 به SARFIX خوش آمدی!\n\nلینک یک پیام از کانال/گروه تلگرام را بفرست "
-        "(مثلاً https://t.me/name/123) تا لینک دانلود مستقیم موقت بگیری.\n"
-        "سهمیه‌ی رایگان روزانه: {q}\n/quota — سهمیه‌ی امروز")
-
-
-async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(HELP.format(q=core.human_bytes(CFG.free_daily)))
-
-
-async def quota_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    day = core.quota_day(time.time(), CFG.reset_hour, CFG.tz_min)
-    left = STORE.remaining(uid, day, CFG.free_daily)
-    await update.message.reply_text(f"سهمیه‌ی باقی‌مانده‌ی امروز: {core.human_bytes(left)} از {core.human_bytes(CFG.free_daily)}")
-
-
-async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    msg = update.message
-    if not allowed(uid):
-        return await msg.reply_text("ربات هنوز برای عموم باز نیست.")
-    info = core.parse_link(msg.text)
-    if not info:
-        if core.parse_invite(msg.text):
-            return await msg.reply_text("لینک دعوت پشتیبانی نمی‌شود؛ لینک یک پیام (مثل t.me/name/123) بفرست.")
-        return await msg.reply_text("لینک یک پیام تلگرام بفرست. مثال: https://t.me/name/123")
-    if uid in ACTIVE:
-        return await msg.reply_text("یک دانلود در حال انجام داری؛ صبر کن تمام شود.")
-    labels = list(rs.load())
-    if not labels or not rs.fernet:
-        return await msg.reply_text("سرویس هنوز آماده نیست (Reader ثبت نشده).")
-    ACTIVE.add(uid)
-    status = await msg.reply_text("🔎 در حال بررسی لینک...")
-    last = {"t": 0.0}
-
-    async def progress(done, total):
-        if time.time() - last["t"] < 4:
-            return
-        last["t"] = time.time()
-        pct = int(done * 100 / total) if total else 0
-        try:
-            await status.edit_text(f"⬇️ در حال دریافت... {pct}% ({core.human_bytes(done)})")
-        except Exception:
-            pass
-
-    try:
-        async with SEM:
-            res = await process_with_readers(info, uid, labels, CFG, STORE, rs.reader, rs._resolve, progress)
-        kb = InlineKeyboardMarkup([[Btn("🚩 گزارش محتوا", callback_data=f"rep:{res['link_id']}")]])
-        limit = f"\n🔁 حداکثر {res['max']} بار دانلود" if res["max"] else ""
-        await status.edit_text(
-            f"✅ آماده شد: {res['name']}\nحجم: {core.human_bytes(res['size'])}\n"
-            f"⏳ اعتبار لینک: {ttl_text(res['ttl'])}{limit}\n\n{res['url']}", reply_markup=kb,
-            disable_web_page_preview=True)  # پیش‌نمایش تلگرام خودش یک دانلود مصرف می‌کرد
-    except UserError as e:
-        await status.edit_text(f"❌ {e}")
-    except FloodWaitError as e:
-        await status.edit_text(f"⏳ تلگرام ربات را موقتاً کند کرده؛ حدود {e.seconds} ثانیه بعد دوباره بفرست.")
-    except (UsernameNotOccupiedError, UsernameInvalidError):
-        await status.edit_text("❌ کانال پیدا نشد (اسم کانال اشتباه است).")
-    except (rs.NoAccess, ChannelPrivateError):
-        await status.edit_text("🔐 Reader به این کانال دسترسی ندارد (عضو نیست، خارج یا حذف شده است). "
-                               "اگر کانال خودت است، Reader را عضو کن و دوباره لینک را بفرست.")
-    except Exception:
-        log.exception("process_link failed")
-        await status.edit_text("❌ خطای داخلی؛ دوباره امتحان کن. اگر تکرار شد به پشتیبانی بگو.")
-    finally:
-        ACTIVE.discard(uid)
-
-
-async def on_report(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    lid = int(q.data.split(":")[1])
-    STORE.add_report(lid, q.from_user.id)
-    await q.answer("گزارشت ثبت شد؛ بررسی می‌شود.", show_alert=True)
-    try:
-        await ctx.bot.send_message(rs.OWNER_ID, f"🚩 گزارش لینک #{lid} از کاربر {q.from_user.id}\nحذف: /revoke {lid}")
-    except Exception:
-        pass
-
-
 def purge(row):
     try:
         os.remove(row["path"])
     except FileNotFoundError:
         pass
     STORE.mark_deleted(row["id"])
-
-
-async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != rs.OWNER_ID or not ctx.args or not ctx.args[0].isdigit():
-        return
-    row = STORE.revoke(int(ctx.args[0]))
-    if not row:
-        return await update.message.reply_text("لینک پیدا نشد.")
-    purge(row)
-    await update.message.reply_text(f"✅ لینک #{row['id']} باطل و فایل حذف شد.")
 
 
 # ---------------- سرور فایل ----------------
@@ -296,33 +197,10 @@ async def health(request):
     return web.Response(text="SARFIX ok")
 
 
-async def post_init(app):
-    STORE.recover(CFG.files_dir)
-    runner = web.AppRunner(make_web_app(), access_log=None)  # مسیر درخواست شامل توکن دانلود است
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", CFG.port).start()
-    app.bot_data["runner"] = runner
-    app.bot_data["cleanup"] = asyncio.create_task(cleanup_loop())
-    log.info("web server on :%s | base url: %s", CFG.port, CFG.base_url or "(PUBLIC_BASE_URL خالی است!)")
-
-
-async def post_shutdown(app):
-    app.bot_data["cleanup"].cancel()
-    await app.bot_data["runner"].cleanup()
-
-
 def main():
-    logging.basicConfig(level=logging.INFO)
-    app = (ApplicationBuilder().token(rs.BOT_TOKEN).concurrent_updates(True)
-           .post_init(post_init).post_shutdown(post_shutdown).build())
-    rs.register(app)  # /genkey /addreader /readers /join /readtest /admins /findcode
-    priv = filters.ChatType.PRIVATE
-    app.add_handler(CommandHandler(["start", "help"], start, filters=priv))
-    app.add_handler(CommandHandler("quota", quota_cmd, filters=priv))
-    app.add_handler(CommandHandler("revoke", revoke_cmd, filters=priv))
-    app.add_handler(CallbackQueryHandler(on_report, pattern=r"^rep:"))
-    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND & priv, on_text))
-    app.run_polling()
+    sys.modules["sarfix_app"] = sys.modules[__name__]  # تا sarfix_bots همین نمونه (STORE و SEM) را ببیند
+    import sarfix_bots
+    sarfix_bots.run()
 
 
 if __name__ == "__main__":
