@@ -12,7 +12,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import (SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError,
                              PasswordHashInvalidError, FloodWaitError, PhoneNumberInvalidError)
-from telethon.tl.types import PeerChannel, ChannelParticipantsAdmins
+from telethon.tl.types import Channel, ChannelParticipantsAdmins
 from telethon.tl.functions.messages import ImportChatInviteRequest
 
 logging.basicConfig(level=logging.INFO)
@@ -238,10 +238,19 @@ async def join_cmd(update, ctx):
         f"✅ Reader عضو {('«' + title + '» ') if title else ''}شد.\nهشدار: فقط برای کانال‌های خودت و کم انجام بده؛ عضویت زیاد باعث مسدودی می‌شود.")
 
 
+class NoAccess(Exception):
+    def __init__(self):
+        super().__init__("Reader عضو این کانال نیست")
+
+
 async def _resolve(c, info):
     if info["private"]:
-        await c.get_dialogs(limit=200)  # تا کانال‌های عضو شناخته شوند
-        return await c.get_entity(PeerChannel(info["chat"]))
+        # عضویت واقعی: کانال باید همین الان در گفت‌وگوهای Reader باشد و ترک نشده باشد
+        async for d in c.iter_dialogs():
+            e = d.entity
+            if isinstance(e, Channel) and e.id == info["chat"] and not e.left:
+                return e
+        raise NoAccess()
     return await c.get_entity(info["chat"])
 
 

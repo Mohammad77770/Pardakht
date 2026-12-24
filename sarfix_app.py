@@ -67,6 +67,8 @@ def pick_label(labels):
 
 async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None):
     """منطق اصلی؛ همه‌ی وابستگی‌ها تزریق می‌شوند تا قابل تست باشد."""
+    if info["private"] and uid != rs.OWNER_ID:  # پیش از هر تماس Reader؛ وجود پیام هم لو نمی‌رود
+        raise UserError(REASON_TEXT["private_not_authorized"])
     async with reader_cm() as c:
         ent = await resolve(c, info)
         # فقط کانال/سوپرگروه؛ وگرنه لینک t.me/<کاربر>/<شماره> گفت‌وگوی خصوصی Reader را می‌خواند
@@ -112,6 +114,20 @@ async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None)
     maxd = cfg.private_max if private else None
     lid = store.add_link(th, uid, path, name, actual, "private_source" if private else "public_source", ttl, maxd)
     return {"url": f"{cfg.base_url}/d/{token}", "link_id": lid, "size": actual, "ttl": ttl, "max": maxd, "name": name}
+
+
+async def process_with_readers(info, uid, labels, cfg, store, reader, resolve, progress=None):
+    """کانال خصوصی: Readerها یکی‌یکی امتحان می‌شوند تا آن‌که عضو است پیدا شود."""
+    first = labels.index(pick_label(labels))
+    order = labels[first:] + labels[:first]
+    if not info["private"]:
+        order = order[:1]
+    for i, label in enumerate(order):
+        try:
+            return await process_link(info, uid, cfg, store, lambda: reader(label), resolve, progress)
+        except (rs.NoAccess, ChannelPrivateError):
+            if i == len(order) - 1:
+                raise
 
 
 def ttl_text(ttl):
@@ -168,10 +184,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    label = pick_label(labels)
     try:
         async with SEM:
-            res = await process_link(info, uid, CFG, STORE, lambda: rs.reader(label), rs._resolve, progress)
+            res = await process_with_readers(info, uid, labels, CFG, STORE, rs.reader, rs._resolve, progress)
         kb = InlineKeyboardMarkup([[Btn("🚩 گزارش محتوا", callback_data=f"rep:{res['link_id']}")]])
         limit = f"\n🔁 حداکثر {res['max']} بار دانلود" if res["max"] else ""
         await status.edit_text(
@@ -184,8 +199,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await status.edit_text(f"⏳ تلگرام ربات را موقتاً کند کرده؛ حدود {e.seconds} ثانیه بعد دوباره بفرست.")
     except (UsernameNotOccupiedError, UsernameInvalidError):
         await status.edit_text("❌ کانال پیدا نشد (اسم کانال اشتباه است).")
-    except ChannelPrivateError:
-        await status.edit_text("🔐 این کانال خصوصی است و سرویس به آن دسترسی ندارد.")
+    except (rs.NoAccess, ChannelPrivateError):
+        await status.edit_text("🔐 Reader به این کانال دسترسی ندارد (عضو نیست، خارج یا حذف شده است). "
+                               "اگر کانال خودت است، Reader را عضو کن و دوباره لینک را بفرست.")
     except Exception:
         log.exception("process_link failed")
         await status.edit_text("❌ خطای داخلی؛ دوباره امتحان کن. اگر تکرار شد به پشتیبانی بگو.")
@@ -248,7 +264,8 @@ async def handle_dl(request: web.Request):
     nbytes = 0
     if row and request.method != "HEAD" and os.path.exists(row["path"]):
         nbytes = requested_bytes(request, row["path"])
-    row, err = STORE.claim_download(th, bool(row) and nbytes == row["size"], nbytes=nbytes)
+    row, err = STORE.claim_download(th, bool(row) and nbytes == row["size"], nbytes=nbytes,
+                                    client=request.headers.get("X-Real-IP") or request.remote or "")
     if err in GONE:
         raise web.HTTPGone(text=GONE[err])
     if err or not os.path.exists(row["path"]):
