@@ -69,6 +69,9 @@ async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None)
     """منطق اصلی؛ همه‌ی وابستگی‌ها تزریق می‌شوند تا قابل تست باشد."""
     async with reader_cm() as c:
         ent = await resolve(c, info)
+        # فقط کانال/سوپرگروه؛ وگرنه لینک t.me/<کاربر>/<شماره> گفت‌وگوی خصوصی Reader را می‌خواند
+        if not any(getattr(ent, k, False) for k in ("broadcast", "megagroup", "gigagroup")):
+            raise UserError("فقط لینک پیامِ کانال‌ها و گروه‌ها پشتیبانی می‌شود.")
         msg = await c.get_messages(ent, ids=info["msg_id"])
         if msg is None:
             raise UserError("پیام پیدا نشد (شماره‌ی پیام اشتباه است یا پاک شده).")
@@ -94,7 +97,8 @@ async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None)
         name = safe_name(msg.file.name or f"file_{msg.id}{msg.file.ext or ''}")
         path = os.path.join(cfg.files_dir, f"{secrets.token_hex(8)}_{name}")
         try:
-            await c.download_media(msg, file=path, progress_callback=progress)
+            # تلتون ممکن است پسوند به نام اضافه کند؛ مسیر واقعی را برمی‌گرداند
+            path = await c.download_media(msg, file=path, progress_callback=progress) or path
             actual = os.path.getsize(path)
         except BaseException:
             store.release(uid, day, size)
@@ -172,7 +176,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         limit = f"\n🔁 حداکثر {res['max']} بار دانلود" if res["max"] else ""
         await status.edit_text(
             f"✅ آماده شد: {res['name']}\nحجم: {core.human_bytes(res['size'])}\n"
-            f"⏳ اعتبار لینک: {ttl_text(res['ttl'])}{limit}\n\n{res['url']}", reply_markup=kb)
+            f"⏳ اعتبار لینک: {ttl_text(res['ttl'])}{limit}\n\n{res['url']}", reply_markup=kb,
+            disable_web_page_preview=True)  # پیش‌نمایش تلگرام خودش یک دانلود مصرف می‌کرد
     except UserError as e:
         await status.edit_text(f"❌ {e}")
     except FloodWaitError as e:
@@ -222,13 +227,28 @@ GONE = {"expired": "لینک منقضی شده است.", "limit": "سقف دفع
         "revoked": "این لینک حذف شده است."}
 
 
+def requested_bytes(request, path):
+    """تعداد بایتی که FileResponse برای این درخواست می‌فرستد (همان منطق Range/If-Range خود aiohttp)."""
+    st = os.stat(path)
+    if_range = request.if_range
+    if if_range is not None and st.st_mtime > if_range.timestamp():
+        return st.st_size
+    try:
+        rng = request.http_range
+    except ValueError:
+        return 0  # 416
+    return len(range(*rng.indices(st.st_size)))
+
+
 async def handle_dl(request: web.Request):
     th = core.token_hash_if_valid(request.match_info["token"], CFG.secret)
     if not th:
         raise web.HTTPNotFound()
-    rng = request.headers.get("Range")
-    is_new = request.method != "HEAD" and (rng is None or rng.strip().startswith("bytes=0-"))
-    row, err = STORE.claim_download(th, is_new)
+    row = STORE.get_link(th)
+    nbytes = 0
+    if row and request.method != "HEAD" and os.path.exists(row["path"]):
+        nbytes = requested_bytes(request, row["path"])
+    row, err = STORE.claim_download(th, bool(row) and nbytes == row["size"], nbytes=nbytes)
     if err in GONE:
         raise web.HTTPGone(text=GONE[err])
     if err or not os.path.exists(row["path"]):
@@ -248,11 +268,20 @@ async def cleanup_loop():
         await asyncio.sleep(600)
 
 
-async def post_init(app):
+def make_web_app():
     web_app = web.Application()
     web_app.router.add_get("/d/{token}", handle_dl)
-    web_app.router.add_get("/", lambda r: web.Response(text="SARFIX ok"))
-    runner = web.AppRunner(web_app)
+    web_app.router.add_get("/", health)
+    return web_app
+
+
+async def health(request):
+    return web.Response(text="SARFIX ok")
+
+
+async def post_init(app):
+    STORE.recover(CFG.files_dir)
+    runner = web.AppRunner(make_web_app(), access_log=None)  # مسیر درخواست شامل توکن دانلود است
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", CFG.port).start()
     app.bot_data["runner"] = runner
@@ -275,7 +304,7 @@ def main():
     app.add_handler(CommandHandler("quota", quota_cmd, filters=priv))
     app.add_handler(CommandHandler("revoke", revoke_cmd, filters=priv))
     app.add_handler(CallbackQueryHandler(on_report, pattern=r"^rep:"))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & priv, on_text))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND & priv, on_text))
     app.run_polling()
 
 

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """SARFIX — منطق خالص و قابل‌تست: لینک‌ها، توکن امضاشده، سیاست دسترسی، سهمیه، ذخیره‌ی لینک‌ها.
 (بدون وابستگی به تلگرام؛ SQL با پارامترهای :name تا بعداً به PostgreSQL منتقل شود.)"""
-import re, hmac, hashlib, secrets, sqlite3, time
+import os, re, hmac, hashlib, secrets, sqlite3, time
 
 LINK = re.compile(r"(?:https?://)?t\.me/(?:(c)/(\d+)|([A-Za-z0-9_]{4,}))/(?:\d+/)?(\d+)")
 INVITE = re.compile(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)")
@@ -85,6 +85,7 @@ class Store:
       user_id INTEGER NOT NULL, path TEXT NOT NULL, filename TEXT NOT NULL,
       size INTEGER NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL,
       max_downloads INTEGER, downloads INTEGER NOT NULL DEFAULT 0,
+      served_bytes INTEGER NOT NULL DEFAULT 0,
       revoked INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS reports (
@@ -96,6 +97,16 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(self.SCHEMA)
+        if "served_bytes" not in [r["name"] for r in self.db.execute("PRAGMA table_info(links)")]:
+            self.db.execute("ALTER TABLE links ADD COLUMN served_bytes INTEGER NOT NULL DEFAULT 0")
+
+    def recover(self, files_dir):
+        """فقط هنگام شروع: رزروهای نیمه‌کاره آزاد و فایل‌های بی‌صاحب (دانلود ناتمام) حذف می‌شوند."""
+        self.db.execute("UPDATE quota SET reserved_bytes = 0")
+        keep = {os.path.abspath(r["path"]) for r in self.db.execute("SELECT path FROM links WHERE deleted = 0")}
+        for entry in os.scandir(files_dir):
+            if entry.is_file() and os.path.abspath(entry.path) not in keep:
+                os.remove(entry.path)
 
     # --- سهمیه: رزرو اتمیک (یک UPDATE شرطی؛ معادل همان SQL در PostgreSQL) ---
     def reserve(self, user_id, day, n, limit):
@@ -135,8 +146,9 @@ class Store:
              "e": now + ttl_seconds, "m": max_downloads, "c": now})
         return cur.lastrowid
 
-    def claim_download(self, token_hash, counts_as_new, now=None):
-        """خروجی: (row|None, خطا). شمارش فقط برای درخواست جدید (نه ادامه‌ی Range)."""
+    def claim_download(self, token_hash, counts_as_new, now=None, nbytes=None):
+        """خروجی: (row|None, خطا). سقف دانلود = مجموع بایت‌های درخواستی ≤ max_downloads × حجم،
+        تا درخواست‌های Range نتوانند سقف را دور بزنند."""
         now = int(now or time.time())
         row = self.db.execute("SELECT * FROM links WHERE token_hash = :h", {"h": token_hash}).fetchone()
         if not row or row["deleted"]:
@@ -145,11 +157,17 @@ class Store:
             return None, "revoked"
         if row["expires_at"] <= now:
             return None, "expired"
-        if counts_as_new:
-            if row["max_downloads"] is not None and row["downloads"] >= row["max_downloads"]:
-                return None, "limit"
-            self.db.execute("UPDATE links SET downloads = downloads + 1 WHERE id = :i", {"i": row["id"]})
+        if nbytes is None:
+            nbytes = row["size"] if counts_as_new else 0
+        if (row["max_downloads"] is not None and nbytes
+                and row["served_bytes"] + nbytes > row["max_downloads"] * row["size"]):
+            return None, "limit"
+        self.db.execute("UPDATE links SET downloads = downloads + :d, served_bytes = served_bytes + :n WHERE id = :i",
+                        {"d": int(counts_as_new), "n": nbytes, "i": row["id"]})
         return row, None
+
+    def get_link(self, token_hash):
+        return self.db.execute("SELECT * FROM links WHERE token_hash = :h", {"h": token_hash}).fetchone()
 
     def revoke(self, link_id):
         row = self.db.execute("SELECT * FROM links WHERE id = :i", {"i": link_id}).fetchone()
