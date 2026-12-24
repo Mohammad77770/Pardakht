@@ -9,7 +9,9 @@ os.environ.update(BOT_TOKEN="1:test", OWNER_ID="1", API_ID="1", API_HASH="x",
 os.chdir(_tmp)
 
 from aiohttp.test_utils import TestServer, TestClient
+from telethon.tl.types import Channel, ChatPhotoEmpty
 import sarfix_app as a
+import reader_setup_bot as rs
 import sarfix_core as core
 
 DATA = os.urandom(300_000)
@@ -77,16 +79,33 @@ class E2E(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.get(res, "HEAD"))[0], 200)
         self.assertEqual((await self.get(res))[0], 200)
         self.assertEqual((await self.get(res))[0], 200)
+        other = {"X-Real-IP": "203.0.113.9"}
         for headers in ({}, {"Range": "bytes=1-"}, {"Range": "bytes=-299999"},
                         {"Range": "bytes=5-6", "If-Range": "Mon, 01 Jan 2001 00:00:00 GMT"}):
-            self.assertEqual((await self.get(res, **headers))[0], 410, headers)
+            self.assertEqual((await self.get(res, **headers, **other))[0], 410, headers)
+        self.assertEqual((await self.get(res))[0], 410)
+
+    async def test_android_chrome_gets_two_downloads(self):
+        res = await run(private=True)
+        for _ in range(2):  # الگوی واقعی لاگ: کامل، سپس ادامه از وسط
+            self.assertEqual((await self.get(res))[0], 200)
+            self.assertEqual((await self.get(res, Range="bytes=120000-"))[:2], (206, DATA[120000:]))
+        self.assertEqual((await self.get(res))[0], 410)
+
+    async def test_continuation_is_bounded(self):
+        res = await run(private=True)
+        await self.get(res)
+        await self.get(res)
+        codes = [(await self.get(res, Range="bytes=1-"))[0] for _ in range(3)]
+        self.assertEqual(codes, [206, 206, 410])
 
     async def test_resume_and_if_range(self):
         res = await run(private=True)
         self.assertEqual((await self.get(res))[0], 200)
         self.assertEqual((await self.get(res, Range="bytes=150000-"))[:2], (206, DATA[150000:]))
         old = {"Range": "bytes=5-6", "If-Range": "Mon, 01 Jan 2001 00:00:00 GMT"}
-        self.assertEqual((await self.get(res, **old))[0], 410)  # کل فایل می‌شد
+        self.assertEqual((await self.get(res, **old))[0], 200)  # کل فایل = دریافت دوم
+        self.assertEqual((await self.get(res))[0], 410)
 
     async def test_expired_revoked_forged(self):
         res, res2 = await run(), await run()
@@ -125,6 +144,72 @@ class E2E(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(os.path.exists(orphan))
         self.assertEqual(a.STORE.remaining(1, "2000-01-01", 10), 10)
         self.assertEqual((await self.get(res))[0], 200)
+
+
+def channel(cid, left=False, noforwards=False):
+    return Channel(id=cid, title="c", photo=ChatPhotoEmpty(), date=None, broadcast=True,
+                   left=left, noforwards=noforwards)
+
+
+class Member(Reader):
+    """Reader ساختگی با فهرست گفت‌وگوها؛ _resolve واقعی روی آن اجرا می‌شود."""
+    def __init__(self, *channels, deleted=False, **kw):
+        super().__init__(**kw)
+        self.channels = channels
+        if deleted:
+            self.msg = None
+
+    async def iter_dialogs(self):
+        for ch in self.channels:
+            yield NS(entity=ch)
+
+
+class PrivateChannel(unittest.IsolatedAsyncioTestCase):
+    INFO = core.parse_link("https://t.me/c/5675326155/2")
+
+    def setUp(self):
+        a.STORE.db.execute("DELETE FROM quota")
+
+    async def fetch(self, readers, uid=1):
+        self.opened = []
+
+        @asynccontextmanager
+        async def reader(label):
+            self.opened.append(label)
+            yield readers[label]
+
+        return await a.process_with_readers(self.INFO, uid, list(readers), a.CFG, a.STORE, reader, rs._resolve)
+
+    def used(self):
+        return a.STORE.db.execute("SELECT TOTAL(used_bytes + reserved_bytes) FROM quota").fetchone()[0]
+
+    async def test_member_gets_file_with_two_download_limit_and_quota(self):
+        other = Member(channel(1))
+        member = Member(channel(5675326155))
+        for _ in range(2):  # هر نوبت چرخشی باید Reader عضو را پیدا کند
+            res = await self.fetch({"reader1": other, "reader2": member})
+            self.assertEqual((res["max"], res["ttl"], res["size"]), (2, a.CFG.private_ttl, len(DATA)))
+        self.assertEqual(self.used(), 2 * len(DATA))
+
+    async def test_no_membership_left_or_deleted(self):
+        for reader in (Member(channel(1)), Member(channel(5675326155, left=True))):
+            with self.assertRaises(rs.NoAccess):
+                await self.fetch({"reader1": reader})
+        with self.assertRaisesRegex(a.UserError, "پیام پیدا نشد"):
+            await self.fetch({"reader1": Member(channel(5675326155), deleted=True)})
+        self.assertEqual(self.used(), 0)
+
+    async def test_protected_refused(self):
+        for reader in (Member(channel(5675326155, noforwards=True)),
+                       Member(channel(5675326155), noforwards=True)):
+            with self.assertRaisesRegex(a.UserError, "محافظت"):
+                await self.fetch({"reader1": reader})
+        self.assertEqual(self.used(), 0)
+
+    async def test_other_users_never_reach_reader(self):
+        with self.assertRaises(a.UserError):
+            await self.fetch({"reader1": Member(channel(5675326155))}, uid=2)
+        self.assertEqual(self.opened, [])
 
 
 if __name__ == "__main__":

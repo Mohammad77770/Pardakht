@@ -85,7 +85,7 @@ class Store:
       user_id INTEGER NOT NULL, path TEXT NOT NULL, filename TEXT NOT NULL,
       size INTEGER NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL,
       max_downloads INTEGER, downloads INTEGER NOT NULL DEFAULT 0,
-      served_bytes INTEGER NOT NULL DEFAULT 0,
+      served_bytes INTEGER NOT NULL DEFAULT 0, clients TEXT NOT NULL DEFAULT '',
       revoked INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS reports (
@@ -97,8 +97,10 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(self.SCHEMA)
-        if "served_bytes" not in [r["name"] for r in self.db.execute("PRAGMA table_info(links)")]:
-            self.db.execute("ALTER TABLE links ADD COLUMN served_bytes INTEGER NOT NULL DEFAULT 0")
+        columns = [r["name"] for r in self.db.execute("PRAGMA table_info(links)")]
+        for name, ddl in (("served_bytes", "INTEGER NOT NULL DEFAULT 0"), ("clients", "TEXT NOT NULL DEFAULT ''")):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE links ADD COLUMN {name} {ddl}")
 
     def recover(self, files_dir):
         """فقط هنگام شروع: رزروهای نیمه‌کاره آزاد و فایل‌های بی‌صاحب (دانلود ناتمام) حذف می‌شوند."""
@@ -146,9 +148,10 @@ class Store:
              "e": now + ttl_seconds, "m": max_downloads, "c": now})
         return cur.lastrowid
 
-    def claim_download(self, token_hash, counts_as_new, now=None, nbytes=None):
-        """خروجی: (row|None, خطا). سقف دانلود = مجموع بایت‌های درخواستی ≤ max_downloads × حجم،
-        تا درخواست‌های Range نتوانند سقف را دور بزنند."""
+    def claim_download(self, token_hash, counts_as_new, now=None, nbytes=None, client=""):
+        """خروجی: (row|None, خطا). max_downloads = تعداد دریافت‌ها. درخواست ناقص (ادامه/Range) از همان
+        دستگاهی که دریافت را شروع کرده شمرده نمی‌شود (کروم هر دانلود را دو تکه می‌گیرد)، تا سقف
+        max_downloads × حجم. هر درخواست دیگری یک دریافت است."""
         now = int(now or time.time())
         row = self.db.execute("SELECT * FROM links WHERE token_hash = :h", {"h": token_hash}).fetchone()
         if not row or row["deleted"]:
@@ -159,11 +162,21 @@ class Store:
             return None, "expired"
         if nbytes is None:
             nbytes = row["size"] if counts_as_new else 0
-        if (row["max_downloads"] is not None and nbytes
-                and row["served_bytes"] + nbytes > row["max_downloads"] * row["size"]):
-            return None, "limit"
-        self.db.execute("UPDATE links SET downloads = downloads + :d, served_bytes = served_bytes + :n WHERE id = :i",
-                        {"d": int(counts_as_new), "n": nbytes, "i": row["id"]})
+        downloads, served, clients = row["downloads"], row["served_bytes"], row["clients"]
+        maximum = row["max_downloads"]
+        if maximum is None:
+            downloads += int(counts_as_new)
+        elif nbytes:
+            key = hashlib.sha256(client.encode()).hexdigest()[:16]
+            if key in clients.split() and nbytes < row["size"] and served + nbytes <= maximum * row["size"]:
+                served += nbytes
+            elif downloads < maximum:
+                downloads += 1
+                clients = f"{clients} {key}"
+            else:
+                return None, "limit"
+        self.db.execute("UPDATE links SET downloads = :d, served_bytes = :s, clients = :c WHERE id = :i",
+                        {"d": downloads, "s": served, "c": clients, "i": row["id"]})
         return row, None
 
     def get_link(self, token_hash):
