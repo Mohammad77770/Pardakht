@@ -16,6 +16,7 @@ from telethon.tl.types import PeerChannel, ChannelParticipantsAdmins
 from telethon.tl.functions.messages import ImportChatInviteRequest
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)  # آدرس درخواست‌ها شامل توکن ربات است
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
 API_ID = int(os.environ["API_ID"])
