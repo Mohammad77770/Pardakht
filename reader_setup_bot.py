@@ -20,7 +20,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
-KEY = os.environ.get("TOKEN_ENCRYPTION_KEY", "").strip()
+KEY = (os.environ.get("TOKEN_ENCRYPTION_KEY") or os.environ.get("TOKENENCRYPTIONKEY") or "").strip()
 fernet = Fernet(KEY.encode()) if KEY else None
 DATA = "/data" if os.path.isdir("/data") else "."
 FILE = os.path.join(DATA, "readers.json")
@@ -102,9 +102,9 @@ async def _delete(update):
 @owner_only
 async def genkey(update, ctx):
     await update.effective_chat.send_message(
-        "کلید رمزنگاری سشن‌ها (محرمانه):\n\n`" + Fernet.generate_key().decode() + "`\n\n"
-        "آن را در Railway با نام TOKEN_ENCRYPTION_KEY بگذار و Redeploy کن. "
-        "کلید را گم نکن؛ بدون آن سشن‌های ذخیره‌شده بی‌مصرف‌اند.", parse_mode="Markdown")
+        "کلید رمزنگاری سشن‌ها (محرمانه):\n\n<code>" + Fernet.generate_key().decode() + "</code>\n\n"
+        "آن را در Railway با نام <code>TOKEN_ENCRYPTION_KEY</code> (با آندرلاین‌ها) بگذار و Redeploy کن. "
+        "کلید را گم نکن؛ بدون آن سشن‌های ذخیره‌شده بی‌مصرف‌اند.", parse_mode="HTML")
 
 
 # ---------------- افزودن Reader ----------------
@@ -159,8 +159,8 @@ async def _finish(update, ctx):
     save(rd)
     await update.effective_chat.send_message(
         f"✅ {label} ثبت شد: {me.first_name or ''} (id {me.id})\n\n"
-        "پشتیبان رمزنگاری‌شده (برای متغیر READER_BLOBS در Railway، فقط اگر Volume نداری):\n"
-        f"`{label}={enc}`", parse_mode="Markdown")
+        "پشتیبان رمزنگاری‌شده (برای متغیر <code>READER_BLOBS</code> در Railway، فقط اگر Volume نداری):\n"
+        f"<code>{label}={enc}</code>", parse_mode="HTML")
     return ConversationHandler.END
 
 
@@ -232,9 +232,9 @@ async def join_cmd(update, ctx):
     label = ctx.args[1] if len(ctx.args) > 1 else None
     async with reader(label) as c:
         res = await c(ImportChatInviteRequest(m.group(1)))
-        title = res.chats[0].title if getattr(res, "chats", None) else "?"
+        title = res.chats[0].title if getattr(res, "chats", None) else ""
     await update.effective_chat.send_message(
-        f"✅ Reader عضو «{title}» شد.\nهشدار: فقط برای کانال‌های خودت و کم انجام بده؛ عضویت زیاد باعث مسدودی می‌شود.")
+        f"✅ Reader عضو {('«' + title + '» ') if title else ''}شد.\nهشدار: فقط برای کانال‌های خودت و کم انجام بده؛ عضویت زیاد باعث مسدودی می‌شود.")
 
 
 async def _resolve(c, info):
@@ -282,6 +282,29 @@ async def admins_cmd(update, ctx):
         f"ادمین‌ها: {len(ids)} نفر\nآیدی‌ها: {ids[:30]}\nآیدی تو در لیست است: {'بله ✅' if OWNER_ID in ids else 'خیر ❌'}")
 
 
+@owner_only
+async def findcode(update, ctx):
+    """اثبات کنترل کانال: ادمین کد را در کانال می‌نویسد؛ Reader آن را می‌خواند."""
+    if len(ctx.args) < 2 or not parse_link(ctx.args[0]):
+        return await update.effective_chat.send_message(
+            "مثال: /findcode https://t.me/c/123456/2 SARFIX-4821\n(اول همین متن را خودت داخل کانال بفرست)")
+    info, code = parse_link(ctx.args[0]), ctx.args[1].strip()
+    label = ctx.args[2] if len(ctx.args) > 2 else None
+    found = None
+    async with reader(label) as c:
+        ent = await _resolve(c, info)
+        async for m in c.iter_messages(ent, limit=50):
+            if code in (m.message or ""):
+                found = m
+                break
+    if found:
+        await update.effective_chat.send_message(
+            f"✅ کد در پیام شماره {found.id} پیدا شد ← فرستنده‌ی آن ادمین (با حق ارسال) این کانال است.\n"
+            "الان می‌توانی پیام کد را از کانال پاک کنی.")
+    else:
+        await update.effective_chat.send_message("❌ کد در ۵۰ پیام آخر پیدا نشد.")
+
+
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     priv = filters.ChatType.PRIVATE
@@ -295,7 +318,7 @@ def main():
         conversation_timeout=600)
     app.add_handler(conv)
     for name, fn in (("genkey", genkey), ("readers", readers_cmd), ("join", join_cmd),
-                     ("readtest", readtest), ("admins", admins_cmd)):
+                     ("readtest", readtest), ("admins", admins_cmd), ("findcode", findcode)):
         app.add_handler(CommandHandler(name, fn, filters=priv))
     app.run_polling()
 
