@@ -6,6 +6,7 @@ SQLite و فایل‌ها روی Volume مسیر `/data`، وب‌سرور aioht
 | فایل | کار |
 | --- | --- |
 | `sarfix_app.py` | تنظیمات، پردازش دانلود، وب‌سرور |
+| `sarfix_downloads.py` | صف دانلود، لغو و تلاش دوباره، «دانلودهای من»، پنل دانلود و Reader |
 | `sarfix_bots.py` | ربات مادر و فرزند، منوها، مدیریت، پیام همگانی، پشتیبان‌گیری |
 | `sarfix_platform.py` | دیتابیس: Tenant، پلن، کیف پول، دفترکل، معرف، مجوز کانال |
 | `sarfix_migrations.py` | ساختار دیتابیس، Migration و پشتیبان پیش از آن |
@@ -34,6 +35,12 @@ SQLite و فایل‌ها روی Volume مسیر `/data`، وب‌سرور aioht
 
 `/start /help /quota /plans /buy کد [تخفیف] /wallet /topup مبلغ کدپیگیری /invite /agency /withdraw مبلغ کارت /history`
 
+## دانلودها
+
+دکمه‌ی «🕘 تاریخچه» (`/history`) فهرست «دانلودهای من» است: وضعیت، لغو، تلاش دوباره، لینک تازه (آدرس قبلی از کار می‌افتد)
+و حذف لینک. مدیر دارای `downloads.manage` از `/admin` ← «📥 دانلودها» صف، لغو، تلاش دوباره و پاکسازی را دارد.
+مالک از «🧩 Readerها» آزمایش اتصال، غیرفعال‌سازی و حذف Reader را دارد؛ افزودن با `/addreader`.
+
 ## ربات فرزند
 
 در ربات مادر: توکن را از @BotFather بگیرید و `/newbot TOKEN` بفرستید (پیام توکن پاک می‌شود).
@@ -59,7 +66,8 @@ SQLite و فایل‌ها روی Volume مسیر `/data`، وب‌سرور aioht
 
 کلیدهای `/set`: `open_public`، `cost_percent`، `ref_levels` (مثل `10,5`)، `max_bots_per_user`، `min_withdraw`،
 `rate_per_minute`، `payment_info`، `support`، `currency`،
-`free_daily_mb`، `max_file_mb`، `public_ttl_hours`، `private_ttl_minutes`، `private_max_downloads`، `max_concurrent`.
+`free_daily_mb`، `max_file_mb`، `public_ttl_hours`، `private_ttl_minutes`، `private_max_downloads`، `max_concurrent`،
+`max_queue_jobs` (20)، `download_timeout_minutes` (30)، `retry_count` (2)، `max_active_links` (20).
 محدودیت‌های دانلود تا وقتی تنظیم نشده‌اند از متغیر محیطی خوانده می‌شوند؛ `/set کلید` بدون مقدار به پیش‌فرض برمی‌گرداند.
 
 ## پلن و پرداخت
@@ -99,9 +107,9 @@ SQLite و فایل‌ها روی Volume مسیر `/data`، وب‌سرور aioht
 
 ## محدودیت‌ها
 
-- صف دانلود در حافظه است؛ دانلود نیمه‌کاره پس از ری‌استارت «قطع‌شده» ثبت می‌شود و ادامه نمی‌یابد.
+- صف دانلود در دیتابیس است و پس از ری‌استارت ادامه می‌یابد، ولی دریافت فایل از تلگرام از ابتدا انجام می‌شود.
 - ربات‌های فرزند در همان پردازه long polling می‌کنند؛ مناسب ده‌ها ربات، نه هزاران. فقط یک Replica.
-- بدون انتخاب کیفیت/فرمت، بدون پنل دکمه‌ای مدیریت، بدون چند مدیر، بدون گزارش هزینه‌ی سرور.
+- بدون انتخاب کیفیت/فرمت، بدون آلبوم، بدون گزارش هزینه‌ی سرور.
 
 ## تست
 
