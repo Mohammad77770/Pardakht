@@ -39,7 +39,26 @@ class Cfg:
 CFG = Cfg()
 os.makedirs(CFG.files_dir, exist_ok=True)
 STORE = platform.Platform(os.path.join(CFG.data, "sarfix.db"))
-SEM = asyncio.Semaphore(CFG.max_concurrent)
+
+
+class Gate:
+    """سقف دانلود هم‌زمان کل سرویس؛ مقدار هر بار خوانده می‌شود تا تغییر از پنل بدون ری‌استارت اثر کند."""
+
+    def __init__(self, limit):
+        self.limit, self.active, self._cond = limit, 0, asyncio.Condition()
+
+    async def __aenter__(self):
+        async with self._cond:
+            await self._cond.wait_for(lambda: self.active < self.limit())
+            self.active += 1
+
+    async def __aexit__(self, *exc):
+        self.active -= 1  # پیش از await تا لغو هم‌زمان، ظرفیت را گم نکند
+        async with self._cond:
+            self._cond.notify_all()
+
+
+SEM = Gate(lambda: STORE.limit("max_concurrent", CFG))
 _rr = {"i": 0}
 
 REASON_TEXT = {
@@ -86,7 +105,7 @@ async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None,
         if not ok:
             raise UserError(REASON_TEXT[reason])
         size = msg.file.size or cfg.unknown_size
-        if size > max(cfg.max_file, store.free_limits(cfg)[1], max((x["max_file_bytes"] or 0 for x in store.active_subs(bot_id, uid)), default=0)):
+        if size > max(store.limit("max_file_mb", cfg), store.free_limits(cfg)[1], max((x["max_file_bytes"] or 0 for x in store.active_subs(bot_id, uid)), default=0)):
             raise UserError(f"حجم فایل ({core.human_bytes(size)}) بیشتر از سقف مجاز است.")
         if size * 1.1 > shutil.disk_usage(cfg.files_dir).free:
             raise UserError("فضای سرور فعلاً کافی نیست؛ کمی بعد دوباره امتحان کن.")
@@ -105,11 +124,10 @@ async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None,
         usage.commit(actual)
     token, th = core.make_token(cfg.secret)
     private = info["private"]
-    ttl = cfg.private_ttl if private else cfg.public_ttl
-    maxd = cfg.private_max if private else None
-    lid = store.add_link(th, uid, path, name, actual, "private_source" if private else "public_source", ttl, maxd)
-    store.db.execute("UPDATE links SET bot_id = ?, chat_id = ? WHERE id = ?",
-                     (bot_id, info["chat"] if private else None, lid))
+    ttl = store.limit("private_ttl_minutes" if private else "public_ttl_hours", cfg)
+    maxd = store.limit("private_max_downloads", cfg) if private else None
+    lid = store.add_link(th, uid, path, name, actual, "private_source" if private else "public_source", ttl, maxd,
+                         bot_id=bot_id, chat_id=info["chat"] if private else None)
     return {"url": f"{cfg.base_url}/d/{token}", "link_id": lid, "size": actual, "ttl": ttl, "max": maxd, "name": name}
 
 

@@ -8,6 +8,8 @@ SQLite و فایل‌ها روی Volume مسیر `/data`، وب‌سرور aioht
 | `sarfix_app.py` | تنظیمات، پردازش دانلود، وب‌سرور |
 | `sarfix_bots.py` | ربات مادر و فرزند، منوها، مدیریت، پیام همگانی، پشتیبان‌گیری |
 | `sarfix_platform.py` | دیتابیس: Tenant، پلن، کیف پول، دفترکل، معرف، مجوز کانال |
+| `sarfix_migrations.py` | ساختار دیتابیس، Migration و پشتیبان پیش از آن |
+| `sarfix_settings.py` | تعریف و اعتبارسنجی تنظیمات |
 | `sarfix_core.py` | تحلیل لینک، توکن دانلود، سهمیه‌ی رایگان |
 | `reader_setup_bot.py` | ثبت و استفاده از Reader |
 
@@ -47,14 +49,16 @@ SQLite و فایل‌ها روی Volume مسیر `/data`، وب‌سرور aioht
 /pending /ok_topup N /no_topup N /ok_wd N /no_wd N
 /approve لینک‌یاشناسه [شماره‌ربات]   /unapprove شناسه   /grants
 /allbots /ban N /unban N /block کاربر /unblock کاربر /revoke شماره‌لینک
-/set کلید مقدار /settings /broadcast مقصد [+دقیقه] متن /backup
+/set کلید مقدار /settings /setlog /broadcast مقصد [+دقیقه] متن /backup
 /readers /addreader /join
 ```
 
 مقصد پیام همگانی: `all`، `bot:شماره`، `owners`، `agents`، `subscribers`، `plan:کد`.
 
 کلیدهای `/set`: `open_public`، `cost_percent`، `ref_levels` (مثل `10,5`)، `max_bots_per_user`، `min_withdraw`،
-`rate_per_minute`، `payment_info`، `support`، `currency`.
+`rate_per_minute`، `payment_info`، `support`، `currency`،
+`free_daily_mb`، `max_file_mb`، `public_ttl_hours`، `private_ttl_minutes`، `private_max_downloads`، `max_concurrent`.
+محدودیت‌های دانلود تا وقتی تنظیم نشده‌اند از متغیر محیطی خوانده می‌شوند؛ `/set کلید` بدون مقدار به پیش‌فرض برمی‌گرداند.
 
 ## پلن و پرداخت
 
@@ -82,11 +86,13 @@ SQLite و فایل‌ها روی Volume مسیر `/data`، وب‌سرور aioht
 
 ## پشتیبان‌گیری، Migration و بازگشت
 
-- اولین اجرا پیش از تغییر ساختار، `/data/sarfix.db.before-v1` می‌سازد. لینک‌ها و سهمیه‌های قبلی حفظ می‌شوند.
+- پیش از هر Migration، از دیتابیسِ دارای داده `/data/sarfix.db.before-vN` ساخته و با `integrity_check` بررسی می‌شود؛
+  اگر نشود (مثلاً فضا پر باشد) سرویس بالا نمی‌آید و دیتابیس تغییر نمی‌کند.
 - هر روز و با `/backup`: `/data/backups/sarfix-*.db` (سه نسخه) و `readers.json.bak`.
 - بازیابی: سرویس را متوقف کنید، نسخه را روی `/data/sarfix.db` کپی کنید (فایل‌های `sarfix.db-wal` و `-shm` را
   پاک کنید) و در صورت نیاز `readers.json.bak` را روی `/data/readers.json`.
-- بازگشت کد: Deploy قبلی را دوباره اجرا کنید و `sarfix.db.before-v1` را برگردانید.
+- بازگشت کد: Deploy قبلی را دوباره اجرا کنید. Migrationها افزایشی‌اند و کد قبلی روی دیتابیس تازه کار می‌کند؛
+  برگرداندن `before-vN` فقط برای خرابی داده است، چون تراکنش‌های بعد از آن را حذف می‌کند.
 - این نسخه‌ها روی همان Volume هستند و جای Volume Backup در Railway را نمی‌گیرند.
 
 ## محدودیت‌ها

@@ -143,13 +143,18 @@ class Store:
         return max(limit - used, 0)
 
     # --- لینک‌ها ---
-    def add_link(self, token_hash, user_id, path, filename, size, scope, ttl_seconds, max_downloads, now=None):
+    def add_link(self, token_hash, user_id, path, filename, size, scope, ttl_seconds, max_downloads, now=None, **extra):
+        """extra: ستون‌های افزوده‌ی لایه‌ی پلتفرم (bot_id, chat_id)؛ در همان INSERT نوشته می‌شوند."""
+        if set(extra) - {"bot_id", "chat_id"}:
+            raise ValueError(extra)
         now = int(now or time.time())
+        columns = "".join(f", {k}" for k in extra)
+        values = "".join(f", :{k}" for k in extra)
         cur = self.db.execute(
-            "INSERT INTO links (token_hash, user_id, path, filename, size, scope, expires_at, max_downloads, created_at) "
-            "VALUES (:h, :u, :p, :f, :s, :sc, :e, :m, :c)",
+            "INSERT INTO links (token_hash, user_id, path, filename, size, scope, expires_at, max_downloads, "
+            f"created_at{columns}) VALUES (:h, :u, :p, :f, :s, :sc, :e, :m, :c{values})",
             {"h": token_hash, "u": user_id, "p": path, "f": filename, "s": size, "sc": scope,
-             "e": now + ttl_seconds, "m": max_downloads, "c": now})
+             "e": now + ttl_seconds, "m": max_downloads, "c": now, **extra})
         return cur.lastrowid
 
     def claim_download(self, token_hash, counts_as_new, now=None, nbytes=None, client=""):
