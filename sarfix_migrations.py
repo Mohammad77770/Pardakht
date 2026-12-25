@@ -85,7 +85,17 @@ CREATE TABLE settings_log (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NU
   new_value TEXT NOT NULL, actor INTEGER NOT NULL, created_at INTEGER NOT NULL);
 """ + _tenant_triggers()
 
-MIGRATIONS = [V1, V2]
+V3 = """
+ALTER TABLE users ADD COLUMN first_name TEXT;
+ALTER TABLE users ADD COLUMN username TEXT;
+ALTER TABLE users ADD COLUMN last_seen INTEGER;
+ALTER TABLE users ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE users ADD COLUMN note TEXT;
+CREATE TABLE admins (user_id INTEGER PRIMARY KEY, role TEXT NOT NULL, permissions TEXT NOT NULL,
+  added_by INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+"""
+
+MIGRATIONS = [V1, V2, V3]
 
 
 def _has_data(db):

@@ -11,6 +11,7 @@ from telethon.errors import FloodWaitError, ChannelPrivateError, UsernameNotOccu
 import reader_setup_bot as rs
 import sarfix_core as core
 import sarfix_app as app_core
+import sarfix_roles as roles
 import sarfix_settings as conf
 
 log = logging.getLogger("sarfix.bots")
@@ -26,6 +27,7 @@ _hits = {}
 DOWNLOAD, SUB, WALLET, INVITE, AGENCY, HISTORY, HELP, SUPPORT, MYBOTS, MANAGE = (
     "⬇️ دانلود", "📦 اشتراک من", "💰 کیف پول", "🎁 دعوت دوستان", "🤝 نمایندگی", "🕘 تاریخچه",
     "📖 راهنما", "🆘 پشتیبانی", "🤖 ربات‌های من", "⚙️ مدیریت ربات")
+ACCOUNT, PREFS = "👤 حساب من", "🔧 تنظیمات"
 
 
 class Redact(logging.Formatter):
@@ -53,13 +55,22 @@ def rate_ok(key, now=None):
     return ok
 
 
+def can(uid, permission):
+    return uid == rs.OWNER_ID or permission in STORE.permissions(uid)
+
+
+def is_staff(uid):
+    return uid == rs.OWNER_ID or bool(STORE.admin_row(uid))
+
+
 def admit(bot_id, uid):
     """دلیل رد، یا None."""
     if STORE.is_blocked(bot_id, uid):
         return "دسترسی تو مسدود شده است."
-    if not is_open(uid):
+    staff = bot_id == 0 and is_staff(uid)  # مدیران در ربات مادر حتی وقتی برای عموم بسته است
+    if not staff and not is_open(uid):
         return "ربات هنوز برای عموم باز نیست."
-    if uid != rs.OWNER_ID and not rate_ok((bot_id, uid)):
+    if not staff and uid != rs.OWNER_ID and not rate_ok((bot_id, uid)):
         return "درخواست‌ها زیاد است؛ یک دقیقه صبر کن."
     return None
 
@@ -75,6 +86,7 @@ def handler(fn):
         text = update.message.text if update.message else ""
         ref = re.match(r"/start(?:@\w+)? ref(\d+)$", text or "")
         STORE.seen(tenant(ctx), uid, int(ref.group(1)) if ref else None)
+        STORE.touch(tenant(ctx), uid, update.effective_user.first_name, update.effective_user.username)
         try:
             return await fn(update, ctx)
         except UserError as e:
@@ -84,14 +96,33 @@ def handler(fn):
     return wrapped
 
 
-def admin(fn):
-    """فقط مالک پلتفرم و فقط در ربات مادر."""
-    inner = handler(fn)
+def need(permission=None):
+    """فقط ربات مادر و مالک یا مدیر دارای مجوز (None = هر مدیر). برای دیگران بی‌پاسخ می‌ماند."""
+    def wrap(fn):
+        inner = handler(fn)
 
-    async def wrapped(update, ctx):
-        if tenant(ctx) == 0 and update.effective_user.id == rs.OWNER_ID:
+        async def wrapped(update, ctx):
+            uid = update.effective_user.id
+            if tenant(ctx) != 0 or not is_staff(uid):
+                return
+            if permission and not can(uid, permission):
+                if update.callback_query:
+                    return await update.callback_query.answer("مجوز این کار را نداری.", show_alert=True)
+                return await update.effective_message.reply_text("❌ مجوز این کار را نداری.")
             await inner(update, ctx)
-    return wrapped
+        return wrapped
+    return wrap
+
+
+def not_own_money(actor, user_id):
+    if actor != rs.OWNER_ID and actor == user_id:
+        raise UserError("درخواست مالی خودت را مدیر دیگری باید بررسی کند.")
+
+
+async def notify_staff(permission, text):
+    for uid in [rs.OWNER_ID] + [r["user_id"] for r in STORE.q("SELECT user_id FROM admins")]:
+        if can(uid, permission):
+            await notify(0, uid, text)
 
 
 def money(n):
@@ -99,7 +130,7 @@ def money(n):
 
 
 def menu(bot_id, uid):
-    rows = [[DOWNLOAD, SUB], [WALLET, INVITE], [AGENCY, HISTORY], [HELP, SUPPORT]]
+    rows = [[DOWNLOAD, SUB], [WALLET, INVITE], [AGENCY, HISTORY], [ACCOUNT, PREFS], [HELP, SUPPORT]]
     if bot_id == 0:
         rows.append([MYBOTS])
     elif STORE.bot(bot_id)["owner_id"] == uid:
@@ -129,6 +160,7 @@ async def start(update, ctx):
 async def help_cmd(update, ctx):
     await update.message.reply_text(
         "• لینک پیام بفرست: https://t.me/name/123 یا https://t.me/c/123456/78 (فقط کانال‌های تأییدشده)\n"
+        "/account حساب من\n/prefs تنظیمات\n"
         "• محتوای محافظت‌شده دانلود نمی‌شود.\n"
         "/quota اشتراک و سهمیه\n/history تاریخچه\n/wallet کیف پول\n/topup مبلغ کدپیگیری\n/plans خرید پلن\n"
         "/buy کدپلن کدتخفیف\n/invite لینک دعوت\n/agency درآمد و زیرمجموعه‌ها\n/withdraw مبلغ شماره‌کارت")
@@ -213,7 +245,7 @@ async def topup_cmd(update, ctx):
         raise UserError("کد پیگیری واریز را هم بنویس: /topup مبلغ کدپیگیری")
     tid = STORE.request_topup(bot_id, uid, amount, note)
     await update.message.reply_text(f"درخواست #{tid} ثبت شد؛ پس از تأیید واریز، موجودی اضافه می‌شود.")
-    await notify(0, rs.OWNER_ID, f"شارژ #{tid}: {money(amount)} ربات {bot_id} کاربر {uid}\nپیگیری: {note}\n"
+    await notify_staff("finance.approve", f"شارژ #{tid}: {money(amount)} ربات {bot_id} کاربر {uid}\nپیگیری: {note}\n"
                                  f"/ok_topup {tid}  یا  /no_topup {tid}")
 
 
@@ -238,7 +270,7 @@ async def withdraw_cmd(update, ctx):
     amount, destination = int(ctx.args[0]), ctx.args[1]
     wid = STORE.request_withdrawal(bot_id, uid, amount, destination)
     await update.message.reply_text(f"درخواست برداشت #{wid} ثبت شد.")
-    await notify(0, rs.OWNER_ID, f"برداشت #{wid}: {money(amount)} ربات {bot_id} کاربر {uid} → {destination}\n"
+    await notify_staff("finance.approve", f"برداشت #{wid}: {money(amount)} ربات {bot_id} کاربر {uid} → {destination}\n"
                                  f"/ok_wd {wid} (پس از واریز)  یا  /no_wd {wid}")
 
 
@@ -333,7 +365,7 @@ async def on_report(update, ctx):
         return await q.answer("لینک پیدا نشد.")
     STORE.add_report(lid, uid)
     await q.answer("گزارشت ثبت شد؛ بررسی می‌شود.", show_alert=True)
-    await notify(0, rs.OWNER_ID, f"🚩 گزارش لینک #{lid} از کاربر {uid}\nحذف: /revoke {lid}")
+    await notify_staff("downloads.manage", f"🚩 گزارش لینک #{lid} از کاربر {uid}\nحذف: /revoke {lid}")
 
 
 # ---------------- مدیریت ربات فرزند ----------------
@@ -447,31 +479,60 @@ async def botname_cmd(update, ctx):
 
 
 # ---------------- مدیریت مرکزی ----------------
-ADMIN_HELP = """/plans_admin · /addplan کد عنوان
-/setplan کد فیلد مقدار  (title gb days price max_downloads max_file_mb concurrency active؛ مقدار - یعنی خالی)
-/discount کد درصد تعداد · /refund شماره‌ی‌خرید
-/pending · /ok_topup N · /no_topup N · /ok_wd N · /no_wd N
-/approve لینک‌یاشناسه‌ی‌کانال [شماره‌ربات] · /unapprove شناسه · /grants
-/allbots · /ban N · /unban N · /block کاربر · /unblock کاربر · /revoke لینک
-/set کلید مقدار (بدون مقدار = پیش‌فرض) · /settings · /setlog · /broadcast مقصد [+دقیقه] متن · /backup
-Readerها: /readers /addreader /join"""
+# (مجوز لازم، متن راهنما)
+ADMIN_HELP = (
+    ("plans.manage", "/plans_admin · /addplan کد عنوان\n/setplan کد فیلد مقدار  "
+                     "(title gb days price max_downloads max_file_mb concurrency active؛ مقدار - یعنی خالی)\n"
+                     "/discount کد درصد تعداد"),
+    ("finance.refund", "/refund شماره‌ی‌خرید"),
+    ("finance.view", "/pending"),
+    ("finance.approve", "/ok_topup N · /no_topup N · /ok_wd N · /no_wd N"),
+    ("channels.manage", "/approve لینک‌یاشناسه‌ی‌کانال [شماره‌ربات] · /unapprove شناسه · /grants"),
+    ("bots.view", "/allbots"),
+    ("bots.manage", "/ban N · /unban N"),
+    ("users.view", "/finduser شناسه‌یا@نام"),
+    ("users.note", "/note شماره‌ربات کاربر متن"),
+    ("users.block", "/block کاربر · /unblock کاربر"),
+    ("downloads.manage", "/revoke لینک"),
+    ("settings.manage", "/set کلید مقدار (بدون مقدار = پیش‌فرض) · /settings · /setlog"),
+    ("broadcast.send", "/broadcast مقصد [+دقیقه] متن"),
+    ("system.backup", "/backup"),
+)
 
 
-@admin
-async def admin_cmd(update, ctx):
+def admin_home(uid):
+    """متن و دکمه‌های صفحه‌ی مدیریت؛ فقط چیزهایی که این مدیر مجوزش را دارد."""
     one = lambda sql: STORE.one(sql)[0]
-    users = one("SELECT COUNT(DISTINCT user_id) FROM users")
-    bots = one("SELECT COUNT(*) FROM bots")
-    done = one("SELECT COUNT(*) FROM jobs WHERE status = 'done'")
-    volume = one("SELECT COALESCE(SUM(bytes),0) FROM jobs")
-    sales = one("SELECT COALESCE(SUM(price),0) FROM purchases WHERE status = 'paid'")
-    await update.message.reply_text(
-        f"کاربران: {users} · ربات‌ها: {bots}\nدانلود موفق: {done} · مصرف: {core.human_bytes(volume)}\n"
-        f"فروش: {money(sales)}\nدر حال دانلود: {len(RUNNING)} · فضای آزاد: "
-        f"{core.human_bytes(shutil.disk_usage(CFG.files_dir).free)}\n\n" + ADMIN_HELP)
+    lines = []
+    if can(uid, "reports.view"):
+        users = one("SELECT COUNT(DISTINCT user_id) FROM users")
+        bots = one("SELECT COUNT(*) FROM bots")
+        done = one("SELECT COUNT(*) FROM jobs WHERE status = 'done'")
+        volume = one("SELECT COALESCE(SUM(bytes),0) FROM jobs")
+        sales = one("SELECT COALESCE(SUM(price),0) FROM purchases WHERE status = 'paid'")
+        lines.append(f"کاربران: {users} · ربات‌ها: {bots}\nدانلود موفق: {done} · مصرف: {core.human_bytes(volume)}\n"
+                     f"فروش: {money(sales)}\nدر حال دانلود: {len(RUNNING)} · فضای آزاد: "
+                     f"{core.human_bytes(shutil.disk_usage(CFG.files_dir).free)}\n")
+    lines += [text for permission, text in ADMIN_HELP if can(uid, permission)]
+    if uid == rs.OWNER_ID:
+        lines.append("/addadmin شناسه\nReaderها: /readers /addreader /join")
+    buttons = []
+    if can(uid, "users.view"):
+        buttons.append([Btn("👥 کاربران", callback_data="adm:users:all:0")])
+    if uid == rs.OWNER_ID:
+        buttons.append([Btn("🛡 مدیران و مجوزها", callback_data="adm:staff")])
+    if can(uid, "audit.view"):
+        buttons.append([Btn("🧾 گزارش عملیات", callback_data="adm:audit:0")])
+    return "\n".join(lines) or "مجوزی برایت فعال نیست.", InlineKeyboardMarkup(buttons)
 
 
-@admin
+@need()
+async def admin_cmd(update, ctx):
+    text, kb = admin_home(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+@need("plans.manage")
 async def plans_admin(update, ctx):
     await update.message.reply_text("\n\n".join(
         f"{p['code']} «{p['title']}» active={p['active']}\ngb={p['volume_bytes'] and p['volume_bytes'] / 1024**3} "
@@ -480,13 +541,14 @@ async def plans_admin(update, ctx):
         for p in STORE.q("SELECT * FROM plans ORDER BY id")))
 
 
-@admin
+@need("plans.manage")
 async def addplan(update, ctx):
     STORE.add_plan(ctx.args[0], " ".join(ctx.args[1:]) or ctx.args[0])
+    STORE.audit(update.effective_user.id, "addplan", ctx.args[0])
     await update.message.reply_text("✅")
 
 
-@admin
+@need("plans.manage")
 async def setplan(update, ctx):
     code, field, raw = ctx.args[0], ctx.args[1], " ".join(ctx.args[2:])
     value = None if raw == "-" else raw
@@ -495,27 +557,31 @@ async def setplan(update, ctx):
         field, unit = units[field]
         value = None if value is None else int(float(value) * unit)
     STORE.set_plan(code, field, value)
-    STORE.audit(rs.OWNER_ID, "setplan", f"{code} {field}={value}")
+    STORE.audit(update.effective_user.id, "setplan", f"{code} {field}={value}")
     await update.message.reply_text("✅")
 
 
-@admin
+@need("plans.manage")
 async def discount_cmd(update, ctx):
     code, percent, uses = ctx.args[0], int(ctx.args[1]), int(ctx.args[2])
     if not 1 <= percent <= 100:
         raise UserError("درصد بین ۱ و ۱۰۰")
     STORE.db.execute("INSERT OR REPLACE INTO discounts (code, percent, max_uses) VALUES (?,?,?)", (code, percent, uses))
+    STORE.audit(update.effective_user.id, "discount", f"{code} {percent}% x{uses}")
     await update.message.reply_text("✅")
 
 
-@admin
+@need("finance.refund")
 async def refund_cmd(update, ctx):
-    row = STORE.refund(int(ctx.args[0]), rs.OWNER_ID)
+    purchase = STORE.one("SELECT user_id FROM purchases WHERE id = ?", int(ctx.args[0]))
+    if purchase:
+        not_own_money(update.effective_user.id, purchase["user_id"])
+    row = STORE.refund(int(ctx.args[0]), update.effective_user.id)
     await update.message.reply_text("✅ بازپرداخت شد.")
     await notify(row["bot_id"], row["user_id"], f"خرید شما بازپرداخت شد: {money(row['price'])}")
 
 
-@admin
+@need("finance.view")
 async def pending_cmd(update, ctx):
     lines = [f"شارژ #{r['id']} ربات {r['bot_id']} کاربر {r['user_id']}: {money(r['amount'])} ({r['note']})"
              for r in STORE.q("SELECT * FROM topups WHERE status = 'pending' LIMIT 20")]
@@ -527,10 +593,13 @@ async def pending_cmd(update, ctx):
 
 
 def decision(kind, approve):
-    @admin
+    @need("finance.approve")
     async def fn(update, ctx):
-        decide = STORE.decide_topup if kind == "topup" else STORE.decide_withdrawal
-        row = decide(int(ctx.args[0]), approve, rs.OWNER_ID)
+        table, decide = ("topups", STORE.decide_topup) if kind == "topup" else ("withdrawals", STORE.decide_withdrawal)
+        pending = STORE.one(f"SELECT user_id FROM {table} WHERE id = ?", int(ctx.args[0]))
+        if pending:
+            not_own_money(update.effective_user.id, pending["user_id"])
+        row = decide(int(ctx.args[0]), approve, update.effective_user.id)
         await update.message.reply_text("✅ ثبت شد.")
         word = "تأیید" if approve else "رد"
         await notify(row["bot_id"], row["user_id"],
@@ -545,30 +614,30 @@ def chat_id_of(text):
     return int(re.sub(r"^-100", "", text))
 
 
-@admin
+@need("channels.manage")
 async def approve_cmd(update, ctx):
     chat = chat_id_of(ctx.args[0])
     bot_id = int(ctx.args[1]) if len(ctx.args) > 1 else -1
-    STORE.grant(chat, bot_id, rs.OWNER_ID)
+    STORE.grant(chat, bot_id, update.effective_user.id)
     await update.message.reply_text(
         f"✅ کانال {chat} برای {'همه‌ی ربات‌ها' if bot_id == -1 else f'ربات {bot_id}'} تأیید شد.\n"
         "فقط کانالی را تأیید کن که صاحب یا مدیرش اجازه‌ی استفاده‌ی مشترک داده است.")
 
 
-@admin
+@need("channels.manage")
 async def unapprove_cmd(update, ctx):
-    STORE.ungrant(chat_id_of(ctx.args[0]), rs.OWNER_ID)
+    STORE.ungrant(chat_id_of(ctx.args[0]), update.effective_user.id, keep_user=rs.OWNER_ID)
     await update.message.reply_text("✅ مجوز برداشته و لینک‌های دیگران باطل شد.")
 
 
-@admin
+@need("channels.manage")
 async def grants_cmd(update, ctx):
     await update.message.reply_text("\n".join(
         f"{g['chat_id']} (ربات {'همه' if g['bot_id'] == -1 else g['bot_id']})"
         for g in STORE.q("SELECT * FROM grants")) or "کانال تأییدشده‌ای نیست.")
 
 
-@admin
+@need("bots.view")
 async def allbots(update, ctx):
     await update.message.reply_text("\n".join(
         f"#{b['id']} @{b['username']} مالک {b['owner_id']} active={b['active']} banned={b['banned']}"
@@ -576,48 +645,59 @@ async def allbots(update, ctx):
 
 
 def ban(value):
-    @admin
+    @need("bots.manage")
     async def fn(update, ctx):
         bot_id = int(ctx.args[0])
         STORE.db.execute("UPDATE bots SET banned = ? WHERE id = ?", (value, bot_id))
-        STORE.audit(rs.OWNER_ID, "ban", f"{bot_id}={value}")
+        STORE.audit(update.effective_user.id, "ban", f"{bot_id}={value}")
         await (stop_child(bot_id) if value else start_child(bot_id))
         await update.message.reply_text("✅")
     return fn
 
 
+def set_block(actor, user_id, value):
+    """مالک مسدود نمی‌شود؛ مدیر دیگر را فقط مالک مسدود یا آزاد می‌کند."""
+    if user_id == rs.OWNER_ID or (actor != rs.OWNER_ID and STORE.admin_row(user_id)):
+        raise UserError("این حساب را نمی‌توانی مسدود یا آزاد کنی.")
+    STORE.block(user_id, blocked=value)
+    STORE.audit(actor, "block", f"{user_id}={value}")
+
+
 def block(value):
-    @admin
+    @need("users.block")
     async def fn(update, ctx):
-        STORE.block(int(ctx.args[0]), blocked=value)
-        STORE.audit(rs.OWNER_ID, "block", f"{ctx.args[0]}={value}")
+        set_block(update.effective_user.id, int(ctx.args[0]), value)
         await update.message.reply_text("✅")
     return fn
 
 
-@admin
+@need("downloads.manage")
 async def revoke_cmd(update, ctx):
     row = STORE.revoke(int(ctx.args[0]))
     if not row:
         raise UserError("لینک پیدا نشد.")
     app_core.purge(row)
+    STORE.audit(update.effective_user.id, "revoke", row["id"])
     await update.message.reply_text(f"✅ لینک #{row['id']} باطل و فایل حذف شد.")
 
 
-@admin
+@need("settings.manage")
 async def set_cmd(update, ctx):
     parts = update.message.text.split(None, 2)
-    STORE.set_setting(parts[1], parts[2] if len(parts) > 2 else "", rs.OWNER_ID)
-    STORE.audit(rs.OWNER_ID, "set", parts[1])
+    uid = update.effective_user.id
+    if parts[1] == "payment_info" and uid != rs.OWNER_ID:  # مقصد پول کاربران
+        raise UserError("راهنمای واریز را فقط مالک تغییر می‌دهد.")
+    STORE.set_setting(parts[1], parts[2] if len(parts) > 2 else "", uid)
+    STORE.audit(uid, "set", parts[1])
     await update.message.reply_text("✅")
 
 
-@admin
+@need("settings.manage")
 async def settings_cmd(update, ctx):
     await update.message.reply_text(settings_text())
 
 
-@admin
+@need("settings.manage")
 async def setlog_cmd(update, ctx):
     rows = STORE.q("SELECT * FROM settings_log ORDER BY id DESC LIMIT 15")
     await update.message.reply_text("\n".join(
@@ -637,7 +717,7 @@ def settings_text():
     return "\n".join(lines)[:4000]
 
 
-@admin
+@need("broadcast.send")
 async def broadcast_cmd(update, ctx):
     _, target, text = update.message.text.split(None, 2)
     send_at = None
@@ -645,12 +725,14 @@ async def broadcast_cmd(update, ctx):
     if delay:
         send_at, text = int(time.time()) + int(delay.group(1)) * 60, text[delay.end():]
     bid, n = STORE.create_broadcast(target, text[:4000], send_at)
+    STORE.audit(update.effective_user.id, "broadcast", f"#{bid} {target} n={n}")
     await update.message.reply_text(f"پیام #{bid} برای {n} گیرنده در صف است.")
 
 
-@admin
+@need("system.backup")
 async def backup_cmd(update, ctx):
     path = backup()
+    STORE.audit(update.effective_user.id, "backup", os.path.basename(path))
     await update.message.reply_text(f"✅ {os.path.basename(path)}")
 
 
@@ -697,6 +779,7 @@ async def broadcast_loop():
 
 # ---------------- ساخت و اجرا ----------------
 def add_handlers(application, bot_id):
+    import sarfix_users as users  # این ماژول از همین فایل ابزار می‌گیرد
     application.bot_data["tenant"] = bot_id
     priv = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     if bot_id == 0:
@@ -706,9 +789,10 @@ def add_handlers(application, bot_id):
         "start": start, "help": help_cmd, "quota": quota_cmd, "plans": plans_cmd, "buy": buy_cmd,
         "wallet": wallet_cmd, "topup": topup_cmd, "invite": invite_cmd, "agency": agency_cmd,
         "withdraw": withdraw_cmd, "history": history_cmd, "welcome": welcome_cmd, "price": price_cmd,
-        "botname": botname_cmd}
+        "botname": botname_cmd, "account": users.account_cmd, "prefs": users.prefs_cmd}
     buttons = {DOWNLOAD: download_hint, SUB: quota_cmd, WALLET: wallet_cmd, INVITE: invite_cmd, AGENCY: agency_cmd,
-               HISTORY: history_cmd, HELP: help_cmd, SUPPORT: support, MANAGE: manage}
+               HISTORY: history_cmd, HELP: help_cmd, SUPPORT: support, MANAGE: manage,
+               ACCOUNT: users.account_cmd, PREFS: users.prefs_cmd}
     if bot_id == 0:
         commands.update({
             "newbot": newbot, "bots": mybots, "admin": admin_cmd, "plans_admin": plans_admin, "addplan": addplan,
@@ -717,12 +801,14 @@ def add_handlers(application, bot_id):
             "ok_wd": decision("wd", True), "no_wd": decision("wd", False), "approve": approve_cmd,
             "unapprove": unapprove_cmd, "grants": grants_cmd, "allbots": allbots, "ban": ban(1), "unban": ban(0),
             "block": block(True), "unblock": block(False), "revoke": revoke_cmd, "set": set_cmd,
-            "settings": settings_cmd, "setlog": setlog_cmd, "broadcast": broadcast_cmd, "backup": backup_cmd})
+            "settings": settings_cmd, "setlog": setlog_cmd, "broadcast": broadcast_cmd, "backup": backup_cmd,
+            "finduser": users.finduser_cmd, "note": users.note_cmd, "addadmin": users.addadmin_cmd})
         buttons[MYBOTS] = mybots
     for name, fn in commands.items():
         application.add_handler(CommandHandler(name, fn, filters=priv))
     for pattern, fn in ((r"^buy:", on_buy_button), (r"^plans$", plans_cmd), (r"^cancel:", on_cancel_button),
-                        (r"^rep:", on_report), (r"^tog:", toggle_bot)):
+                        (r"^rep:", on_report), (r"^tog:", toggle_bot),
+                        (r"^acc:", users.on_account), (r"^adm:", users.on_admin)):
         application.add_handler(CallbackQueryHandler(fn, pattern=pattern))
     for label, fn in buttons.items():
         application.add_handler(MessageHandler(filters.Text([label]) & priv, fn))

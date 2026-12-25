@@ -9,6 +9,8 @@ SQLite و فایل‌ها روی Volume مسیر `/data`، وب‌سرور aioht
 | `sarfix_bots.py` | ربات مادر و فرزند، منوها، مدیریت، پیام همگانی، پشتیبان‌گیری |
 | `sarfix_platform.py` | دیتابیس: Tenant، پلن، کیف پول، دفترکل، معرف، مجوز کانال |
 | `sarfix_migrations.py` | ساختار دیتابیس، Migration و پشتیبان پیش از آن |
+| `sarfix_users.py` | حساب کاربر، پنل کاربران و مدیران |
+| `sarfix_roles.py` | نقش‌ها و مجوزها |
 | `sarfix_settings.py` | تعریف و اعتبارسنجی تنظیمات |
 | `sarfix_core.py` | تحلیل لینک، توکن دانلود، سهمیه‌ی رایگان |
 | `reader_setup_bot.py` | ثبت و استفاده از Reader |
@@ -49,7 +51,7 @@ SQLite و فایل‌ها روی Volume مسیر `/data`، وب‌سرور aioht
 /pending /ok_topup N /no_topup N /ok_wd N /no_wd N
 /approve لینک‌یاشناسه [شماره‌ربات]   /unapprove شناسه   /grants
 /allbots /ban N /unban N /block کاربر /unblock کاربر /revoke شماره‌لینک
-/set کلید مقدار /settings /setlog /broadcast مقصد [+دقیقه] متن /backup
+/set کلید مقدار /settings /setlog /finduser /note /addadmin /broadcast مقصد [+دقیقه] متن /backup
 /readers /addreader /join
 ```
 
