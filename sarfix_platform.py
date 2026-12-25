@@ -6,6 +6,7 @@ import os, time, shutil, sqlite3
 from contextlib import contextmanager
 import sarfix_core as core
 import sarfix_migrations as migrations
+import sarfix_roles as roles
 import sarfix_settings as conf
 
 ALL_BOTS = -1
@@ -80,6 +81,77 @@ class Platform(core.Store):
         self.db.execute("INSERT OR IGNORE INTO users (bot_id, user_id, referrer_id, created_at) VALUES (?,?,?,?)",
                         (bot_id, user_id, referrer_id, int(time.time())))
 
+    # ---------- حساب کاربر ----------
+    def touch(self, bot_id, user_id, first_name, username):
+        self.db.execute("UPDATE users SET first_name = ?, username = ?, last_seen = ? "
+                        "WHERE bot_id = ? AND user_id = ?",
+                        ((first_name or "")[:64], username, int(time.time()), bot_id, user_id))
+
+    def user(self, bot_id, user_id):
+        return self.one("SELECT * FROM users WHERE bot_id = ? AND user_id = ?", bot_id, user_id)
+
+    def set_notify(self, bot_id, user_id, value):
+        self.db.execute("UPDATE users SET notify = ? WHERE bot_id = ? AND user_id = ?",
+                        (int(value), bot_id, user_id))
+
+    def set_note(self, bot_id, user_id, note, actor):
+        if not self.db.execute("UPDATE users SET note = ? WHERE bot_id = ? AND user_id = ?",
+                               (note[:500] or None, bot_id, user_id)).rowcount:
+            raise core.UserError("چنین کاربری ثبت نشده است.")
+        self.audit(actor, "note", f"{bot_id}:{user_id}")
+
+    def list_users(self, kind="all", page=0, size=8, now=None):
+        """خروجی: (ردیف‌های صفحه، تعداد کل). kind: all | new (۷ روز) | subs | blocked"""
+        now = int(now or time.time())
+        where, args = {
+            "all": ("1", ()),
+            "new": ("u.created_at > ?", (now - 7 * DAY,)),
+            "subs": ("EXISTS (SELECT 1 FROM subscriptions s WHERE s.bot_id = u.bot_id AND s.user_id = u.user_id "
+                     "AND s.status = 'active' AND s.expires_at > ?)", (now,)),
+            "blocked": ("EXISTS (SELECT 1 FROM blocks b WHERE b.user_id = u.user_id AND b.bot_id IN (u.bot_id, -1))",
+                        ()),
+        }[kind]
+        total = self.one(f"SELECT COUNT(*) c FROM users u WHERE {where}", *args)["c"]
+        return self.q(f"SELECT * FROM users u WHERE {where} ORDER BY u.created_at DESC, u.user_id DESC "
+                      "LIMIT ? OFFSET ?", *args, size, page * size), total
+
+    def find_users(self, text):
+        text = text.strip().lstrip("@")
+        if text.isdecimal():
+            return self.q("SELECT * FROM users WHERE user_id = ? LIMIT 20", int(text))
+        return self.q("SELECT * FROM users WHERE username = ? COLLATE NOCASE LIMIT 20", text)
+
+    # ---------- مدیران و مجوزها (مالک در این جدول نیست) ----------
+    def admin_row(self, user_id):
+        return self.one("SELECT * FROM admins WHERE user_id = ?", user_id)
+
+    def permissions(self, user_id):
+        row = self.admin_row(user_id)
+        return set(row["permissions"].split(",")) & set(roles.PERMISSIONS) if row else set()
+
+    def set_role(self, user_id, role, actor):
+        """نقش تازه مجوزها را به پیش‌فرض همان نقش برمی‌گرداند."""
+        if role not in roles.ROLES or user_id <= 0:
+            raise core.UserError("نقش یا شناسه نامعتبر است.")
+        now = int(time.time())
+        self.db.execute(
+            "INSERT INTO admins (user_id, role, permissions, added_by, created_at, updated_at) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, permissions = excluded.permissions, "
+            "updated_at = excluded.updated_at", (user_id, role, ",".join(roles.ROLES[role][1]), actor, now, now))
+        self.audit(actor, "role", f"{user_id}={role}")
+
+    def toggle_permission(self, user_id, permission, actor):
+        if permission not in roles.PERMISSIONS or not self.admin_row(user_id):
+            raise core.UserError("مدیر یا مجوز پیدا نشد.")
+        have = self.permissions(user_id) ^ {permission}
+        self.db.execute("UPDATE admins SET permissions = ?, updated_at = ? WHERE user_id = ?",
+                        (",".join(p for p in roles.PERMISSIONS if p in have), int(time.time()), user_id))
+        self.audit(actor, "permission", f"{user_id} {permission}={permission in have}")
+
+    def remove_admin(self, user_id, actor):
+        if self.db.execute("DELETE FROM admins WHERE user_id = ?", (user_id,)).rowcount:
+            self.audit(actor, "role_removed", user_id)
+
     def is_blocked(self, bot_id, user_id):
         return bool(self.one("SELECT 1 FROM blocks WHERE user_id = ? AND bot_id IN (?, ?)", user_id, bot_id, ALL_BOTS))
 
@@ -130,10 +202,10 @@ class Platform(core.Store):
                         (chat_id, bot_id, approved_by, int(time.time())))
         self.audit(approved_by, "grant", f"{chat_id} bot={bot_id}")
 
-    def ungrant(self, chat_id, actor):
-        """مجوز را برمی‌دارد و لینک‌های صادرشده از آن کانال را (جز لینک‌های خود actor) باطل می‌کند."""
+    def ungrant(self, chat_id, actor, keep_user=None):
+        """مجوز را برمی‌دارد و لینک‌های صادرشده از آن کانال را (جز لینک‌های keep_user، پیش‌فرض: خود actor) باطل می‌کند."""
         self.db.execute("DELETE FROM grants WHERE chat_id = ?", (chat_id,))
-        self.db.execute("UPDATE links SET revoked = 1 WHERE chat_id = ? AND user_id != ?", (chat_id, actor))
+        self.db.execute("UPDATE links SET revoked = 1 WHERE chat_id = ? AND user_id != ?", (chat_id, keep_user or actor))
         self.audit(actor, "ungrant", chat_id)
 
     def is_granted(self, chat_id, bot_id):
@@ -393,8 +465,12 @@ class Platform(core.Store):
         with self.tx():
             bid = self.db.execute("INSERT INTO broadcasts (text, send_at) VALUES (?, ?)",
                                   (text, send_at or now)).lastrowid
-            n = self.db.execute(f"INSERT INTO deliveries (broadcast_id, bot_id, user_id) SELECT {int(bid)}, * FROM ({sql})",
-                                args).rowcount
+            # کاربرانی که دریافت پیام همگانی را خاموش کرده‌اند کنار گذاشته می‌شوند
+            n = self.db.execute(
+                f"INSERT INTO deliveries (broadcast_id, bot_id, user_id) WITH t(b, u) AS ({sql}) "
+                f"SELECT {int(bid)}, b, u FROM t WHERE NOT EXISTS "
+                "(SELECT 1 FROM users WHERE users.bot_id = t.b AND users.user_id = t.u AND users.notify = 0)",
+                args).rowcount
         return bid, n
 
     def due_deliveries(self, limit=20):

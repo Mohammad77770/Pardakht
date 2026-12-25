@@ -247,7 +247,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(s.claim_download("h", True)[1], None)
         self.assertEqual(s.remaining(1, "d", 100), 95)
         self.assertEqual((s.get_link("h")["bot_id"], s.get_link("h")["chat_id"]), (0, None))
-        self.assertTrue(os.path.exists(path + ".before-v2"))
+        self.assertTrue(os.path.exists(path + ".before-v3"))
         platform.Platform(path)  # اجرای دوباره بی‌اثر است
 
     def test_backup_restores_money_and_keeps_n(self):
@@ -294,11 +294,11 @@ class Migration(unittest.TestCase):
     def test_v1_with_money_but_no_links_is_backed_up_then_upgraded(self):
         path = v1_database()
         s = platform.Platform(path)
-        self.assertEqual((version(path), s.balance(0, 5)), (2, 700))
-        self.assertEqual(version(path + ".before-v2"), 1)
-        os.remove(path + ".before-v2")
+        self.assertEqual((version(path), s.balance(0, 5)), (3, 700))
+        self.assertEqual(version(path + ".before-v3"), 1)
+        os.remove(path + ".before-v3")
         platform.Platform(path)  # اجرای دوباره: نه Migration، نه پشتیبان تازه
-        self.assertFalse(os.path.exists(path + ".before-v2"))
+        self.assertFalse(os.path.exists(path + ".before-v3"))
 
     def test_failed_backup_or_migration_changes_nothing(self):
         path = v1_database()
@@ -314,6 +314,18 @@ class Migration(unittest.TestCase):
         db = sqlite3.connect(path)
         self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name = 'half'").fetchone())
         db.close()
+
+
+    def test_v2_production_data_upgrades_to_users_schema(self):
+        path = os.path.join(tempfile.mkdtemp(), "v2.db")
+        with mock.patch.object(migrations, "MIGRATIONS", [migrations.V1, migrations.V2]):
+            old = platform.Platform(path)
+        old.seen(0, 5)
+        old.db.close()
+        s = platform.Platform(path)
+        self.assertEqual((version(path), version(path + ".before-v3")), (3, 2))
+        self.assertEqual((s.user(0, 5)["notify"], s.permissions(5)), (1, set()))
+        s.seen(0, 6)  # همان INSERT نسخه‌ی قبل، برای بازگشت
 
 
 class TenantGuards(unittest.TestCase):
@@ -435,6 +447,13 @@ class FakeTelegram(BaseRequest):
         else:
             result = True
         return 200, json.dumps({"ok": True, "result": result}).encode()
+
+
+def callbacks(params):
+    markup = params.get("reply_markup") or {}
+    if isinstance(markup, str):
+        markup = json.loads(markup)
+    return [b["callback_data"] for row in markup.get("inline_keyboard", []) for b in row if "callback_data" in b]
 
 
 CHILD_TOKEN = "222222:" + "A" * 35
@@ -572,6 +591,119 @@ class BotFlow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await bots.start_child(1))
         await self.say(self.mother, 1, "/unban 1")
         self.assertIn(1, bots.CHILDREN)
+
+    async def press(self, application, uid, data):
+        """لمس یک دکمه؛ خروجی: (متن پاسخ‌ها، دکمه‌های صفحه‌ی تازه)."""
+        self.n += 1
+        chat = {"id": uid, "type": "private"}
+        query = {"id": str(self.n), "chat_instance": "x", "data": data,
+                 "from": {"id": uid, "is_bot": False, "first_name": "u"},
+                 "message": {"message_id": self.n, "date": int(time.time()), "chat": chat, "text": "."}}
+        before = len(FakeTelegram.calls)
+        await application.process_update(
+            Update.de_json({"update_id": self.n, "callback_query": query}, application.bot))
+        calls = FakeTelegram.calls[before:]
+        text = "\n".join(str(p.get("text", "")) for _, _, p in calls)
+        return text, [d for _, _, p in calls for d in callbacks(p)]
+
+    async def test_owner_assigns_role_and_permissions_are_enforced(self):
+        await self.say(self.mother, 100, "/start")
+        self.assertIn("کاربران", await self.say(self.mother, 1, "/admin"))
+        self.assertIn("نقش", await self.say(self.mother, 1, "/addadmin 50"))
+        self.assertIn("پشتیبانی", (await self.press(self.mother, 1, "adm:role:50:support"))[0])
+        self.assertEqual(self.s.permissions(50), {"users.view", "users.note"})
+
+        await self.say(self.mother, 50, "/start")
+        self.assertIn("یادداشت ذخیره", await self.say(self.mother, 50, "/note 0 100 خوش‌حساب"))
+        self.assertIn("خوش‌حساب", (await self.press(self.mother, 50, "adm:u:0:100"))[0])
+        for command in ("/set max_file_mb 1", "/block 100", "/backup", "/pending", "/addplan x y"):
+            self.assertIn("مجوز", await self.say(self.mother, 50, command), command)
+        for data in ("adm:blk:0:100:1", "adm:staff", "adm:perm:50:settings.manage", "adm:role:50:super_admin",
+                     "adm:audit:0", "adm:bogus"):
+            self.assertIn("مجوز", (await self.press(self.mother, 50, data))[0], data)
+        self.assertEqual((self.s.permissions(50), self.s.is_blocked(0, 100)), ({"users.view", "users.note"}, False))
+
+        await self.press(self.mother, 1, "adm:perm:50:users.block")
+        await self.press(self.mother, 50, "adm:blk:0:100:1")
+        self.assertTrue(self.s.is_blocked(0, 100))
+        self.assertEqual(self.s.one("SELECT actor FROM audit WHERE action = 'block'")["actor"], 50)
+
+        await self.press(self.mother, 1, "adm:delok:50")
+        self.assertEqual(await self.say(self.mother, 50, "/finduser 100"), "")
+        self.assertEqual((await self.press(self.mother, 50, "adm:users:all:0"))[0], "")
+
+    async def test_strangers_and_child_bots_get_no_admin_access(self):
+        await self.say(self.mother, 100, f"/newbot {CHILD_TOKEN}")
+        child = bots.CHILDREN[1]
+        self.s.set_role(50, "super_admin", 1)
+        for application, uid in ((self.mother, 5), (child, 50), (child, 1)):
+            self.assertEqual(await self.say(application, uid, "/finduser 100"), "")
+            self.assertEqual((await self.press(application, uid, "adm:staff"))[0], "")
+        self.assertIn("فقط مالک", await self.say(self.mother, 50, "/addadmin 60"))
+        self.assertIn("مجوز", (await self.press(self.mother, 50, "adm:role:60:super_admin"))[0])
+        self.assertIsNone(self.s.admin_row(60))
+
+    async def test_staff_cannot_touch_owner_admins_payment_or_own_money(self):
+        self.s.set_role(50, "super_admin", 1)
+        self.s.set_role(60, "readonly", 1)
+        for target in (1, 60, 50):
+            self.assertIn("نمی‌توانی", await self.say(self.mother, 50, f"/block {target}"))
+            self.assertFalse(self.s.is_blocked(0, target))
+        self.assertIn("فقط مالک", await self.say(self.mother, 50, "/set payment_info 6037"))
+        self.assertEqual(self.s.setting("payment_info"), "")
+        await self.say(self.mother, 50, "/start")
+        topup = self.s.request_topup(0, 50, 1000, "r")
+        self.assertIn("مدیر دیگری", await self.say(self.mother, 50, f"/ok_topup {topup}"))
+        self.assertEqual(self.s.balance(0, 50), 0)
+        self.s.set_role(70, "finance", 1)
+        await self.say(self.mother, 70, f"/ok_topup {topup}")
+        self.assertEqual(self.s.balance(0, 50), 1000)
+        pid = self.s.buy(0, 50, plan(self.s), "k")
+        self.assertIn("مدیر دیگری", await self.say(self.mother, 50, f"/refund {pid}"))
+
+    async def test_every_button_answers(self):
+        """همه‌ی دکمه‌های حساب و پنل را دنبال می‌کند؛ هیچ دکمه‌ای نباید بی‌پاسخ یا خطادار باشد."""
+        for uid in range(100, 112):
+            await self.say(self.mother, uid, "/start")
+        self.s.set_role(50, "admin", 1)
+        seen, queue = set(), []
+        for command in ("/admin", "/account", "/prefs", "/addadmin 77", bots.ACCOUNT, bots.PREFS):
+            before = len(FakeTelegram.calls)
+            await self.say(self.mother, 1, command)
+            queue += [d for _, _, p in FakeTelegram.calls[before:] for d in callbacks(p)]
+        with self.assertNoLogs("telegram.ext.Application", "ERROR"):
+            while queue:
+                data = queue.pop()
+                if data in seen:
+                    continue
+                seen.add(data)
+                before = len(FakeTelegram.calls)
+                text, more = await self.press(self.mother, 1, data)
+                self.assertIn("answerCallbackQuery", [n for _, n, _ in FakeTelegram.calls[before:]], data)
+                self.assertNotIn("❌", text, data)
+                self.assertNotIn("دستور نادرست", text, data)
+                queue += more
+        for prefix in ("adm:users:", "adm:users:all:1", "adm:u:", "adm:blk:", "adm:a:", "adm:perm:", "adm:roles:",
+                       "adm:delok:", "adm:audit:", "adm:home", "acc:notify:", "acc:me", "plans"):
+            self.assertTrue(any(d.startswith(prefix) for d in seen), prefix)
+        self.assertTrue(all(len(d.encode()) <= 64 for d in seen))
+
+    async def test_account_profile_and_broadcast_opt_out(self):
+        await self.say(self.mother, 5, "/start")
+        await self.say(self.mother, 6, "/start")
+        self.assertEqual(self.s.user(0, 5)["first_name"], "u")
+        self.assertIn("شناسه: 5", await self.say(self.mother, 5, "/account"))
+        await self.press(self.mother, 5, "acc:notify:0")
+        self.assertEqual((self.s.user(0, 5)["notify"], self.s.user(0, 6)["notify"]), (0, 1))
+        _, n = self.s.create_broadcast("all", "x")
+        self.assertEqual([r["user_id"] for r in self.s.due_deliveries()], [6])
+        self.assertEqual(n, 1)
+
+    async def test_admin_works_while_bot_is_closed(self):
+        self.s.set_setting("open_public", "0")
+        self.s.set_role(50, "support", 1)
+        self.assertIn("finduser", await self.say(self.mother, 50, "/admin"))
+        self.assertIn("باز نیست", await self.say(self.mother, 5, "/account"))
 
     async def test_settings_commands_are_owner_only_and_logged(self):
         self.assertIn("✅", await self.say(self.mother, 1, "/set max_file_mb 50"))
