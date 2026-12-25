@@ -6,7 +6,6 @@ from telegram import Bot, Update, InlineKeyboardButton as Btn, InlineKeyboardMar
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ContextTypes, filters)
-from telethon.errors import FloodWaitError, ChannelPrivateError, UsernameNotOccupiedError, UsernameInvalidError
 
 import reader_setup_bot as rs
 import sarfix_core as core
@@ -173,7 +172,9 @@ async def support(update, ctx):
 
 @handler
 async def download_hint(update, ctx):
-    await update.message.reply_text("لینک پیام تلگرام را بفرست. مثال: https://t.me/name/123")
+    await update.message.reply_text(
+        "لینک پیام تلگرام را بفرست. مثال: https://t.me/name/123",
+        reply_markup=InlineKeyboardMarkup([[Btn("📂 دانلودهای من", callback_data="dl:list:0")]]))
 
 
 @handler
@@ -275,86 +276,26 @@ async def withdraw_cmd(update, ctx):
 
 
 @handler
-async def history_cmd(update, ctx):
-    names = {"done": "✅", "failed": "❌", "cancelled": "✖️", "running": "⏳", "interrupted": "⚠️"}
-    rows = STORE.history(tenant(ctx), update.effective_user.id)
-    await update.message.reply_text("\n".join(
-        f"{names[r['status']]} {r['day']} {r['filename'] or ''} {core.human_bytes(r['bytes']) if r['bytes'] else ''}"
-        for r in rows) or "هنوز دانلودی نداری.")
-
-
-@handler
 async def on_link(update, ctx):
-    bot_id, uid, msg = tenant(ctx), update.effective_user.id, update.message
+    import sarfix_downloads as downloads
+    msg = update.message
     info = core.parse_link(msg.text)
     if not info:
         if core.parse_invite(msg.text):
             raise UserError("لینک دعوت پشتیبانی نمی‌شود؛ لینک یک پیام (مثل t.me/name/123) بفرست.")
         return await msg.reply_text("لینک یک پیام تلگرام بفرست. مثال: https://t.me/name/123")
-    if sum(1 for b, u, _ in RUNNING.values() if (b, u) == (bot_id, uid)) >= STORE.concurrency(bot_id, uid):
-        raise UserError("به سقف دانلود هم‌زمان رسیده‌ای؛ صبر کن یکی تمام شود.")
-    labels = list(rs.load())
-    if not labels or not rs.fernet:
-        raise UserError("سرویس هنوز آماده نیست (Reader ثبت نشده).")
-    job = STORE.new_job(bot_id, uid, core.quota_day(time.time(), CFG.reset_hour, CFG.tz_min))
-    RUNNING[job] = (bot_id, uid, asyncio.current_task())
-    cancel = InlineKeyboardMarkup([[Btn("✖️ لغو", callback_data=f"cancel:{job}")]])
-    status, outcome = None, "failed"
-    last = {"t": 0.0}
-
-    async def progress(done, total):
-        if time.time() - last["t"] < 4:
-            return
-        last["t"] = time.time()
-        pct = int(done * 100 / total) if total else 0
-        try:
-            await status.edit_text(f"⬇️ در حال دریافت... {pct}% ({core.human_bytes(done)} از "
-                                   f"{core.human_bytes(total)})", reply_markup=cancel)
-        except TelegramError:
-            pass
-
-    try:
-        # protect_content: لینک از ربات فرزند فوروارد نشود
-        status = await msg.reply_text("🔎 در صف پردازش...", reply_markup=cancel, protect_content=bool(bot_id))
-        async with app_core.SEM:
-            res = await app_core.process_with_readers(info, uid, labels, CFG, STORE, rs.reader, rs._resolve,
-                                                      progress, bot_id=bot_id, job_id=job)
-        outcome = "done"
-        STORE.finish_job(job, outcome, res["size"], res["name"])
-        kb = InlineKeyboardMarkup([[Btn("🚩 گزارش محتوا", callback_data=f"rep:{res['link_id']}")]])
-        limit = f"\n🔁 حداکثر {res['max']} بار دانلود" if res["max"] else ""
-        await status.edit_text(
-            f"✅ آماده شد: {res['name']}\nحجم: {core.human_bytes(res['size'])}\n"
-            f"⏳ اعتبار لینک: {app_core.ttl_text(res['ttl'])}{limit}\n\n{res['url']}",
-            reply_markup=kb, disable_web_page_preview=True)
-    except asyncio.CancelledError:
-        outcome = "cancelled"
-        await status.edit_text("✖️ دانلود لغو شد.")
-    except UserError as e:
-        await status.edit_text(f"❌ {e}")
-    except FloodWaitError as e:
-        await status.edit_text(f"⏳ تلگرام ربات را موقتاً کند کرده؛ حدود {e.seconds} ثانیه بعد دوباره بفرست.")
-    except (UsernameNotOccupiedError, UsernameInvalidError):
-        await status.edit_text("❌ کانال پیدا نشد (اسم کانال اشتباه است).")
-    except (rs.NoAccess, ChannelPrivateError):
-        await status.edit_text("🔐 Reader به این کانال دسترسی ندارد (عضو نیست، خارج یا حذف شده است).")
-    except Exception:
-        log.exception("download failed")
-        await status.edit_text("❌ خطای داخلی؛ دوباره امتحان کن. اگر تکرار شد به پشتیبانی بگو.")
-    finally:
-        RUNNING.pop(job, None)
-        if outcome != "done":
-            STORE.finish_job(job, outcome)
+    await downloads.enqueue(ctx.bot, tenant(ctx), update.effective_user.id, info)
 
 
 @handler
 async def on_cancel_button(update, ctx):
+    import sarfix_downloads as downloads
     q = update.callback_query
-    entry = RUNNING.get(int(q.data.split(":")[1]))
-    if not entry or entry[:2] != (tenant(ctx), update.effective_user.id):
+    job = STORE.job(int(q.data.split(":")[1]))
+    if not job or (job["bot_id"], job["user_id"]) != (tenant(ctx), update.effective_user.id) \
+            or not await downloads.cancel(job["id"]):
         return await q.answer("دانلود فعالی نیست.")
-    entry[2].cancel()
-    await q.answer("در حال لغو...")
+    await q.answer("لغو شد.")
 
 
 @handler
@@ -493,7 +434,7 @@ ADMIN_HELP = (
     ("users.view", "/finduser شناسه‌یا@نام"),
     ("users.note", "/note شماره‌ربات کاربر متن"),
     ("users.block", "/block کاربر · /unblock کاربر"),
-    ("downloads.manage", "/revoke لینک"),
+    ("downloads.manage", "/revoke لینک · دکمه‌ی «📥 دانلودها»"),
     ("settings.manage", "/set کلید مقدار (بدون مقدار = پیش‌فرض) · /settings · /setlog"),
     ("broadcast.send", "/broadcast مقصد [+دقیقه] متن"),
     ("system.backup", "/backup"),
@@ -511,15 +452,18 @@ def admin_home(uid):
         volume = one("SELECT COALESCE(SUM(bytes),0) FROM jobs")
         sales = one("SELECT COALESCE(SUM(price),0) FROM purchases WHERE status = 'paid'")
         lines.append(f"کاربران: {users} · ربات‌ها: {bots}\nدانلود موفق: {done} · مصرف: {core.human_bytes(volume)}\n"
-                     f"فروش: {money(sales)}\nدر حال دانلود: {len(RUNNING)} · فضای آزاد: "
+                     f"فروش: {money(sales)}\nدر صف و در حال دانلود: {STORE.active_jobs()} · فضای آزاد: "
                      f"{core.human_bytes(shutil.disk_usage(CFG.files_dir).free)}\n")
     lines += [text for permission, text in ADMIN_HELP if can(uid, permission)]
     if uid == rs.OWNER_ID:
-        lines.append("/addadmin شناسه\nReaderها: /readers /addreader /join")
+        lines.append("/addadmin شناسه\nReaderها: دکمه‌ی «🧩 Readerها» · /readers /addreader /join")
     buttons = []
     if can(uid, "users.view"):
         buttons.append([Btn("👥 کاربران", callback_data="adm:users:all:0")])
+    if can(uid, "downloads.manage"):
+        buttons.append([Btn("📥 دانلودها", callback_data="adm:dl:active:0")])
     if uid == rs.OWNER_ID:
+        buttons.append([Btn("🧩 Readerها", callback_data="adm:rd")])
         buttons.append([Btn("🛡 مدیران و مجوزها", callback_data="adm:staff")])
     if can(uid, "audit.view"):
         buttons.append([Btn("🧾 گزارش عملیات", callback_data="adm:audit:0")])
@@ -779,7 +723,8 @@ async def broadcast_loop():
 
 # ---------------- ساخت و اجرا ----------------
 def add_handlers(application, bot_id):
-    import sarfix_users as users  # این ماژول از همین فایل ابزار می‌گیرد
+    import sarfix_users as users  # این دو ماژول از همین فایل ابزار می‌گیرند
+    import sarfix_downloads as downloads
     application.bot_data["tenant"] = bot_id
     priv = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     if bot_id == 0:
@@ -788,10 +733,10 @@ def add_handlers(application, bot_id):
     commands = {
         "start": start, "help": help_cmd, "quota": quota_cmd, "plans": plans_cmd, "buy": buy_cmd,
         "wallet": wallet_cmd, "topup": topup_cmd, "invite": invite_cmd, "agency": agency_cmd,
-        "withdraw": withdraw_cmd, "history": history_cmd, "welcome": welcome_cmd, "price": price_cmd,
+        "withdraw": withdraw_cmd, "history": downloads.history_cmd, "welcome": welcome_cmd, "price": price_cmd,
         "botname": botname_cmd, "account": users.account_cmd, "prefs": users.prefs_cmd}
     buttons = {DOWNLOAD: download_hint, SUB: quota_cmd, WALLET: wallet_cmd, INVITE: invite_cmd, AGENCY: agency_cmd,
-               HISTORY: history_cmd, HELP: help_cmd, SUPPORT: support, MANAGE: manage,
+               HISTORY: downloads.history_cmd, HELP: help_cmd, SUPPORT: support, MANAGE: manage,
                ACCOUNT: users.account_cmd, PREFS: users.prefs_cmd}
     if bot_id == 0:
         commands.update({
@@ -807,7 +752,7 @@ def add_handlers(application, bot_id):
     for name, fn in commands.items():
         application.add_handler(CommandHandler(name, fn, filters=priv))
     for pattern, fn in ((r"^buy:", on_buy_button), (r"^plans$", plans_cmd), (r"^cancel:", on_cancel_button),
-                        (r"^rep:", on_report), (r"^tog:", toggle_bot),
+                        (r"^rep:", on_report), (r"^dl:", downloads.on_download), (r"^tog:", toggle_bot),
                         (r"^acc:", users.on_account), (r"^adm:", users.on_admin)):
         application.add_handler(CallbackQueryHandler(fn, pattern=pattern))
     for label, fn in buttons.items():
@@ -846,6 +791,7 @@ async def stop_child(bot_id):
 
 
 async def post_init(application):
+    import sarfix_downloads as downloads
     STORE.recover(CFG.files_dir)
     runner = web.AppRunner(app_core.make_web_app(), access_log=None)  # مسیر درخواست شامل توکن دانلود است
     await runner.setup()
@@ -854,10 +800,16 @@ async def post_init(application):
     for row in STORE.q("SELECT id FROM bots WHERE active = 1 AND banned = 0"):
         await start_child(row["id"])
     application.bot_data["runner"] = runner
+    await downloads.resume()
     application.bot_data["tasks"] = [asyncio.create_task(x()) for x in
                                      (app_core.cleanup_loop, backup_loop, broadcast_loop)]
     log.info("web server on :%s | base url: %s | child bots: %s", CFG.port,
              CFG.base_url or "(PUBLIC_BASE_URL خالی است!)", len(CHILDREN) - 1)
+
+
+async def post_stop(application):
+    import sarfix_downloads as downloads
+    await downloads.shutdown()
 
 
 async def post_shutdown(application):
@@ -873,6 +825,6 @@ def run():
     for h in logging.getLogger().handlers:
         h.setFormatter(Redact(logging.BASIC_FORMAT))
     mother = (ApplicationBuilder().token(rs.BOT_TOKEN).concurrent_updates(True)
-              .post_init(post_init).post_shutdown(post_shutdown).build())
+              .post_init(post_init).post_stop(post_stop).post_shutdown(post_shutdown).build())
     add_handlers(mother, 0)
     mother.run_polling()

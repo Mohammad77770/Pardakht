@@ -4,10 +4,11 @@
 هندلرهای ربات (مادر و فرزند) در sarfix_bots.py و قواعد داده در sarfix_platform.py است.
 متغیرهای لازم: BOT_TOKEN OWNER_ID API_ID API_HASH TOKEN_ENCRYPTION_KEY PUBLIC_BASE_URL
 اختیاری: OPEN_TO_PUBLIC=1  ALLOWED_IDS=1,2  FREE_DAILY_BYTES  MAX_FILE_BYTES  PUBLIC_TTL_HOURS ..."""
-import os, re, sys, time, asyncio, logging, secrets, shutil, hashlib, hmac
+import os, re, sys, time, asyncio, logging, secrets, shutil, hashlib, hmac, heapq, itertools
+from contextlib import asynccontextmanager
 from urllib.parse import quote
 from aiohttp import web
-from telethon.errors import ChannelPrivateError
+from telethon.errors import ChannelPrivateError, FloodWaitError
 
 import reader_setup_bot as rs
 import sarfix_core as core
@@ -42,24 +43,48 @@ STORE = platform.Platform(os.path.join(CFG.data, "sarfix.db"))
 
 
 class Gate:
-    """سقف دانلود هم‌زمان کل سرویس؛ مقدار هر بار خوانده می‌شود تا تغییر از پنل بدون ری‌استارت اثر کند."""
+    """سقف دانلود هم‌زمان کل سرویس؛ مقدار هر بار خوانده می‌شود تا تغییر از پنل بدون ری‌استارت اثر کند.
+    صف اولویت‌دار است: عدد کوچک‌تر زودتر، و در اولویت برابر به ترتیب ورود."""
 
     def __init__(self, limit):
         self.limit, self.active, self._cond = limit, 0, asyncio.Condition()
+        self._waiting, self._seq = [], itertools.count()
 
-    async def __aenter__(self):
+    async def acquire(self, priority=1):
+        key = (priority, next(self._seq))
         async with self._cond:
-            await self._cond.wait_for(lambda: self.active < self.limit())
-            self.active += 1
+            heapq.heappush(self._waiting, key)
+            try:
+                await self._cond.wait_for(lambda: self._waiting[0] == key and self.active < self.limit())
+                self.active += 1
+            finally:  # لغو در صف هم باید نوبت را آزاد کند
+                self._waiting.remove(key)
+                heapq.heapify(self._waiting)
+                self._cond.notify_all()
 
-    async def __aexit__(self, *exc):
+    async def release(self):
         self.active -= 1  # پیش از await تا لغو هم‌زمان، ظرفیت را گم نکند
         async with self._cond:
             self._cond.notify_all()
 
+    @asynccontextmanager
+    async def slot(self, priority=1):
+        await self.acquire(priority)
+        try:
+            yield
+        finally:
+            await self.release()
+
+    async def __aenter__(self):
+        await self.acquire()
+
+    async def __aexit__(self, *exc):
+        await self.release()
+
 
 SEM = Gate(lambda: STORE.limit("max_concurrent", CFG))
 _rr = {"i": 0}
+INFLIGHT = {}  # مسیر فایل در حال دریافت -> حجم اعلام‌شده
 
 REASON_TEXT = {
     "protected": "🔒 این کانال/پیام «محافظت‌شده» است و طبق قوانین سرویس دانلودش ممکن نیست. "
@@ -107,40 +132,66 @@ async def process_link(info, uid, cfg, store, reader_cm, resolve, progress=None,
         size = msg.file.size or cfg.unknown_size
         if size > max(store.limit("max_file_mb", cfg), store.free_limits(cfg)[1], max((x["max_file_bytes"] or 0 for x in store.active_subs(bot_id, uid)), default=0)):
             raise UserError(f"حجم فایل ({core.human_bytes(size)}) بیشتر از سقف مجاز است.")
-        if size * 1.1 > shutil.disk_usage(cfg.files_dir).free:
+        # حجمی که دانلودهای در جریان هنوز ننوشته‌اند هم کنار گذاشته می‌شود
+        pending = sum(max(n - (os.path.getsize(p) if os.path.exists(p) else 0), 0) for p, n in INFLIGHT.items())
+        if size * 1.1 > shutil.disk_usage(cfg.files_dir).free - pending:
             raise UserError("فضای سرور فعلاً کافی نیست؛ کمی بعد دوباره امتحان کن.")
         usage = store.begin_usage(bot_id, uid, size, cfg, job_id)
         name = safe_name(msg.file.name or f"file_{msg.id}{msg.file.ext or ''}")
         path = os.path.join(cfg.files_dir, f"{secrets.token_hex(8)}_{name}")
+        key = path
+        INFLIGHT[key] = size
         try:
             # تلتون ممکن است پسوند به نام اضافه کند؛ مسیر واقعی را برمی‌گرداند
             path = await c.download_media(msg, file=path, progress_callback=progress) or path
             actual = os.path.getsize(path)
+            # مجوز ممکن است در حین دریافت لغو شده باشد
+            if info["private"] and not (is_owner or store.is_granted(info["chat"], bot_id)):
+                raise UserError(REASON_TEXT["private_not_authorized"])
         except BaseException:
+            INFLIGHT.pop(key, None)
             usage.release()
             if os.path.exists(path):
                 os.remove(path)
             raise
         usage.commit(actual)
-    token, th = core.make_token(cfg.secret)
-    private = info["private"]
-    ttl = store.limit("private_ttl_minutes" if private else "public_ttl_hours", cfg)
-    maxd = store.limit("private_max_downloads", cfg) if private else None
-    lid = store.add_link(th, uid, path, name, actual, "private_source" if private else "public_source", ttl, maxd,
-                         bot_id=bot_id, chat_id=info["chat"] if private else None)
+    try:
+        token, th = core.make_token(cfg.secret)
+        private = info["private"]
+        ttl = store.limit("private_ttl_minutes" if private else "public_ttl_hours", cfg)
+        maxd = store.limit("private_max_downloads", cfg) if private else None
+        lid = store.add_link(th, uid, path, name, actual, "private_source" if private else "public_source", ttl, maxd,
+                             bot_id=bot_id, chat_id=info["chat"] if private else None)
+        if job_id:  # از این به بعد اجرای دوباره‌ی همین کار، دوباره دانلود و کسر نمی‌کند
+            store.set_job(job_id, link_id=lid)
+    finally:
+        INFLIGHT.pop(key, None)
     return {"url": f"{cfg.base_url}/d/{token}", "link_id": lid, "size": actual, "ttl": ttl, "max": maxd, "name": name}
 
 
 async def process_with_readers(info, uid, labels, cfg, store, reader, resolve, progress=None, **tenant):
-    """کانال خصوصی: Readerها یکی‌یکی امتحان می‌شوند تا آن‌که عضو است پیدا شود."""
+    """Readerهای فعال یکی‌یکی امتحان می‌شوند تا آن‌که عضو و سالم است پیدا شود."""
+    labels = [x for x in labels if not store.reader_disabled(x)]
+    if not labels:
+        raise UserError("Reader فعالی نیست؛ به پشتیبانی بگو.")
     first = labels.index(pick_label(labels))
     order = labels[first:] + labels[:first]
-    if not info["private"]:
-        order = order[:1]
     for i, label in enumerate(order):
+        @asynccontextmanager
+        async def cm(label=label):
+            store.reader_used(label)
+            async with reader(label) as c:
+                yield c
+
         try:
-            return await process_link(info, uid, cfg, store, lambda: reader(label), resolve, progress, **tenant)
-        except (rs.NoAccess, ChannelPrivateError):
+            res = await process_link(info, uid, cfg, store, cm, resolve, progress, **tenant)
+            store.reader_ok(label)
+            return res
+        except (rs.NoAccess, ChannelPrivateError):  # مشکل عضویت است، نه خرابی Reader
+            if i == len(order) - 1:
+                raise
+        except (RuntimeError, FloodWaitError, ConnectionError, KeyError) as e:
+            store.reader_failed(label, type(e).__name__)
             if i == len(order) - 1:
                 raise
 
@@ -194,11 +245,26 @@ async def handle_dl(request: web.Request):
         "Cache-Control": "no-store"})
 
 
+def sweep():
+    """لینک‌های منقضی و باطل و فایل‌های بی‌صاحب حذف می‌شوند. خروجی: (تعداد لینک، تعداد فایل بی‌صاحب)."""
+    expired = STORE.expired_links()
+    for row in expired:
+        purge(row)
+    keep = {os.path.abspath(r["path"]) for r in STORE.q("SELECT path FROM links WHERE deleted = 0")}
+    busy = [os.path.abspath(p) for p in INFLIGHT]
+    orphans = 0
+    for entry in os.scandir(CFG.files_dir):
+        path = os.path.abspath(entry.path)
+        if entry.is_file() and path not in keep and not any(path.startswith(p) for p in busy):
+            os.remove(path)
+            orphans += 1
+    return len(expired), orphans
+
+
 async def cleanup_loop():
     while True:
         try:
-            for row in STORE.expired_links():
-                purge(row)
+            sweep()
         except Exception:
             log.exception("cleanup failed")
         await asyncio.sleep(600)

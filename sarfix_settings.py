@@ -32,6 +32,10 @@ SPECS = {
     "public_ttl_hours": Spec("اعتبار لینک عمومی (ساعت)", low=1, high=720, env="public_ttl", unit=3600),
     "private_ttl_minutes": Spec("اعتبار لینک خصوصی (دقیقه)", low=1, high=1440, env="private_ttl", unit=60),
     "private_max_downloads": Spec("دفعات دانلود لینک خصوصی", low=1, high=100, env="private_max"),
+    "max_queue_jobs": Spec("سقف کل دانلودهای در صف و در حال اجرا؛ بیشتر از آن «سرور شلوغ است»", "20", 1, 500),
+    "download_timeout_minutes": Spec("مهلت هر تلاش دانلود (دقیقه)", "30", 1, 600),
+    "retry_count": Spec("تلاش دوباره پس از خطای گذرا", "2", 0, 5),
+    "max_active_links": Spec("سقف لینک فعال و دانلود جاری هر کاربر", "20", 1, 1000),
     "max_concurrent": Spec("دانلود هم‌زمان کل سرویس", low=1, high=10, env="max_concurrent"),
 }
 

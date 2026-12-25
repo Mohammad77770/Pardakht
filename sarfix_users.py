@@ -7,6 +7,7 @@ from telegram.error import BadRequest
 
 import sarfix_bots as b
 import sarfix_core as core
+import sarfix_downloads as dl
 import sarfix_roles as roles
 
 PAGE = 8
@@ -195,8 +196,9 @@ def audit_view(page):
 
 
 # ---------------- مسیریاب دکمه‌های مدیریت ----------------
-NEEDS = {"users": "users.view", "u": "users.view", "blk": "users.block", "audit": "audit.view"}
-OWNER_ONLY = {"staff", "a", "role", "roles", "perm", "del", "delok"}
+NEEDS = {"users": "users.view", "u": "users.view", "blk": "users.block", "audit": "audit.view",
+         **{a: "downloads.manage" for a in ("dl", "dj", "dc", "dr", "disk", "clean")}}
+OWNER_ONLY = {"staff", "a", "role", "roles", "perm", "del", "delok", "rd", "rdc", "rdt", "rdd", "rddok"}
 
 
 @b.need()
@@ -218,6 +220,8 @@ async def on_admin(update, ctx):
     elif action == "blk":
         b.set_block(actor, int(args[1]), args[2] == "1")
         view = profile_view(actor, int(args[0]), int(args[1]))
+    elif action in dl.ADMIN_ACTIONS:
+        view = await dl.admin_action(actor, action, args)
     elif action == "audit":
         view = audit_view(max(0, int(args[0])))
     elif action == "staff":

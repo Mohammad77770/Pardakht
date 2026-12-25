@@ -393,9 +393,75 @@ class Platform(core.Store):
         return self.db.execute("INSERT INTO jobs (bot_id, user_id, day, created_at) VALUES (?,?,?,?)",
                                (bot_id, user_id, day, int(time.time()))).lastrowid
 
-    def finish_job(self, job_id, status, size=0, filename=None):
-        self.db.execute("UPDATE jobs SET status = ?, bytes = ?, filename = ? WHERE id = ?",
-                        (status, size, filename, job_id))
+    def finish_job(self, job_id, status, size=0, filename=None, error=None):
+        self.db.execute("UPDATE jobs SET status = ?, bytes = ?, filename = ?, error = ?, finished_at = ?, "
+                        "phase = NULL WHERE id = ?", (status, size, filename, error, int(time.time()), job_id))
+
+    # ---------- صف دانلود ----------
+    JOB_FIELDS = {"chat", "msg_id", "private", "link_id", "error", "received", "total", "attempts",
+                  "started_at", "status_msg", "phase"}
+
+    def job(self, job_id):
+        return self.one("SELECT * FROM jobs WHERE id = ?", job_id)
+
+    def set_job(self, job_id, **fields):
+        if set(fields) - self.JOB_FIELDS:
+            raise ValueError(fields)
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.db.execute(f"UPDATE jobs SET {sets} WHERE id = ?", (*fields.values(), job_id))
+
+    def active_jobs(self, bot_id=None, user_id=None):
+        """تعداد دانلودهای در صف یا در حال اجرا."""
+        if bot_id is None:
+            return self.one("SELECT COUNT(*) c FROM jobs WHERE status = 'running'")["c"]
+        return self.one("SELECT COUNT(*) c FROM jobs WHERE status = 'running' AND bot_id = ? AND user_id = ?",
+                        bot_id, user_id)["c"]
+
+    def jobs_page(self, where="1", args=(), page=0, size=8):
+        """where فقط متن ثابت داخل کد است؛ مقدارها در args. خروجی: (ردیف‌ها، تعداد کل)."""
+        total = self.one(f"SELECT COUNT(*) c FROM jobs WHERE {where}", *args)["c"]
+        return self.q(f"SELECT * FROM jobs WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                      *args, size, page * size), total
+
+    def live_link(self, link_id):
+        return self.one("SELECT * FROM links WHERE id = ? AND deleted = 0 AND revoked = 0 AND expires_at > ?",
+                        link_id, int(time.time()))
+
+    def live_links(self, bot_id, user_id):
+        return self.one("SELECT COUNT(*) c FROM links WHERE bot_id = ? AND user_id = ? AND deleted = 0 "
+                        "AND revoked = 0 AND expires_at > ?", bot_id, user_id, int(time.time()))["c"]
+
+    def set_link_token(self, link_id, token_hash):
+        """توکن تازه برای همان فایل؛ آدرس قبلی از کار می‌افتد و شمارنده‌ی دریافت‌ها حفظ می‌شود."""
+        self.db.execute("UPDATE links SET token_hash = ? WHERE id = ?", (token_hash, link_id))
+
+    # ---------- وضعیت Readerها (نشست‌ها در readers.json می‌مانند) ----------
+    def reader_state(self, label):
+        return self.one("SELECT * FROM reader_state WHERE label = ?", label)
+
+    def _reader_set(self, label, **fields):
+        self.db.execute("INSERT OR IGNORE INTO reader_state (label) VALUES (?)", (label,))
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.db.execute(f"UPDATE reader_state SET {sets} WHERE label = ?", (*fields.values(), label))
+
+    def reader_used(self, label):
+        self._reader_set(label, last_used=int(time.time()))
+
+    def reader_ok(self, label):
+        self._reader_set(label, last_ok=int(time.time()))
+
+    def reader_failed(self, label, error):
+        self._reader_set(label, last_error=error[:100], error_at=int(time.time()))
+
+    def reader_disabled(self, label):
+        row = self.reader_state(label)
+        return bool(row and row["disabled"])
+
+    def set_reader_disabled(self, label, disabled):
+        self._reader_set(label, disabled=int(disabled))
+
+    def forget_reader(self, label):
+        self.db.execute("DELETE FROM reader_state WHERE label = ?", (label,))
 
     def history(self, bot_id, user_id, limit=10):
         return self.q("SELECT * FROM jobs WHERE bot_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?",
@@ -425,7 +491,7 @@ class Platform(core.Store):
         day = core.quota_day(now, cfg.reset_hour, cfg.tz_min)
         if max_count is not None and self.one(
                 "SELECT COUNT(*) c FROM jobs WHERE user_id = ? AND day = ? AND free = 1 "
-                "AND status IN ('running','done')", user_id, day)["c"] >= max_count:
+                "AND status IN ('running','done') AND id != ?", user_id, day, job_id or 0)["c"] >= max_count:
             raise core.UserError("تعداد دانلود رایگان امروز تمام شده است.")
         if not self.reserve(user_id, day, size, daily):
             left = self.remaining(user_id, day, daily)
@@ -433,14 +499,17 @@ class Platform(core.Store):
             raise core.UserError(f"سهمیه‌ی امروزت کافی نیست. باقی‌مانده: {core.human_bytes(left)}؛ "
                                  f"حجم این فایل: {core.human_bytes(size)}. تمدید حدود {hours} ساعت دیگر.")
         if job_id:
-            self.db.execute("UPDATE jobs SET free = 1 WHERE id = ?", (job_id,))
+            self.db.execute("UPDATE jobs SET free = 1, day = ? WHERE id = ?", (day, job_id))
         return Usage(lambda actual: self.commit(user_id, day, size, actual),
                      lambda: self.release(user_id, day, size))
 
     def recover(self, files_dir):
         super().recover(files_dir)
         self.db.execute("UPDATE subscriptions SET reserved_bytes = 0, reserved_count = 0")
-        self.db.execute("UPDATE jobs SET status = 'interrupted' WHERE status = 'running'")
+        # کارهایی که لینک پیامشان ثبت شده دوباره وارد صف می‌شوند؛ بقیه (نسخه‌ی قبل) قطع‌شده‌اند
+        self.db.execute("UPDATE jobs SET status = 'interrupted' WHERE status = 'running' AND chat IS NULL")
+        self.db.execute("UPDATE jobs SET phase = 'queued', free = CASE WHEN link_id IS NULL THEN 0 ELSE free END "
+                        "WHERE status = 'running'")
 
     # ---------- پیام همگانی ----------
     def create_broadcast(self, target, text, send_at=None):

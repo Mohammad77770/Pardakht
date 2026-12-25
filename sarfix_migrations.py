@@ -95,7 +95,18 @@ CREATE TABLE admins (user_id INTEGER PRIMARY KEY, role TEXT NOT NULL, permission
   added_by INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 """
 
-MIGRATIONS = [V1, V2, V3]
+# صف دانلود ماندگار. status همان مقدارهای قبلی می‌ماند (running = در صف یا در حال دریافت؛ phase جدا)
+# تا کد نسخه‌ی قبل روی همین دیتابیس کار کند.
+V4 = "".join(f"ALTER TABLE jobs ADD COLUMN {c};\n" for c in (
+    "chat TEXT", "msg_id INTEGER", "private INTEGER", "link_id INTEGER", "error TEXT", "received INTEGER",
+    "total INTEGER", "attempts INTEGER NOT NULL DEFAULT 0", "started_at INTEGER", "finished_at INTEGER",
+    "status_msg INTEGER", "phase TEXT")) + """
+CREATE INDEX jobs_status ON jobs (status, id);
+CREATE TABLE reader_state (label TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0, last_used INTEGER,
+  last_ok INTEGER, last_error TEXT, error_at INTEGER);
+"""
+
+MIGRATIONS = [V1, V2, V3, V4]
 
 
 def _has_data(db):
