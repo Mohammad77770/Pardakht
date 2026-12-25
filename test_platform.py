@@ -8,6 +8,7 @@ import test_app as base  # متغیرهای محیطی و Reader ساختگی
 import sarfix_app as a
 import sarfix_bots as bots
 import sarfix_core as core
+import sarfix_migrations as migrations
 import sarfix_platform as platform
 import reader_setup_bot as rs
 from telegram import Update
@@ -246,7 +247,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(s.claim_download("h", True)[1], None)
         self.assertEqual(s.remaining(1, "d", 100), 95)
         self.assertEqual((s.get_link("h")["bot_id"], s.get_link("h")["chat_id"]), (0, None))
-        self.assertTrue(os.path.exists(path + ".before-v1"))
+        self.assertTrue(os.path.exists(path + ".before-v2"))
         platform.Platform(path)  # اجرای دوباره بی‌اثر است
 
     def test_backup_restores_money_and_keeps_n(self):
@@ -268,6 +269,136 @@ class Recovery(unittest.TestCase):
         s.recover(tempfile.mkdtemp())
         self.assertEqual(s.history(0, 5)[0]["status"], "interrupted")
         self.assertEqual(s.active_subs(0, 5)[0]["reserved_bytes"], 0)
+
+
+def v1_database():
+    """دیتابیسی با ساختار نسخه‌ی ۱ (همان که کد فعلی main می‌سازد) و کمی داده، بدون هیچ لینک."""
+    path = os.path.join(tempfile.mkdtemp(), "v1.db")
+    with mock.patch.object(migrations, "MIGRATIONS", [migrations.V1]):
+        s = platform.Platform(path)
+    s.seen(0, 5)
+    s.post(0, 5, "wallet", 700, "topup", "t", "t")
+    s.db.close()
+    return path
+
+
+def version(path):
+    db = sqlite3.connect(path)
+    try:
+        return db.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        db.close()
+
+
+class Migration(unittest.TestCase):
+    def test_v1_with_money_but_no_links_is_backed_up_then_upgraded(self):
+        path = v1_database()
+        s = platform.Platform(path)
+        self.assertEqual((version(path), s.balance(0, 5)), (2, 700))
+        self.assertEqual(version(path + ".before-v2"), 1)
+        os.remove(path + ".before-v2")
+        platform.Platform(path)  # اجرای دوباره: نه Migration، نه پشتیبان تازه
+        self.assertFalse(os.path.exists(path + ".before-v2"))
+
+    def test_failed_backup_or_migration_changes_nothing(self):
+        path = v1_database()
+        with mock.patch.object(migrations, "verified_copy", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                platform.Platform(path)
+        self.assertEqual(version(path), 1)
+        broken = "CREATE TABLE half (x);\nSELECT * FROM nope;"
+        with mock.patch.object(migrations, "MIGRATIONS", [migrations.V1, broken]):
+            with self.assertRaises(sqlite3.OperationalError):
+                platform.Platform(path)
+        self.assertEqual(version(path), 1)
+        db = sqlite3.connect(path)
+        self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name = 'half'").fetchone())
+        db.close()
+
+
+class TenantGuards(unittest.TestCase):
+    def test_database_rejects_unknown_moved_or_deleted_tenant(self):
+        s = fresh()
+        one, two = s.add_bot(100, 1001, "a", "x"), s.add_bot(200, 1002, "b", "y")
+        s.seen(one, 5)
+        s.post(one, 5, "wallet", 10, "topup", "r", "i")
+        s.block(5)
+        s.grant(7, -1, 1)
+        for bad in (lambda: s.seen(99, 5), lambda: s.post(99, 5, "wallet", 1, "topup", "r", "i2"),
+                    lambda: s.new_job(99, 5, "d"),
+                    lambda: s.db.execute("UPDATE users SET bot_id = ? WHERE user_id = 5", (two,)),
+                    lambda: s.db.execute("DELETE FROM bots WHERE id = ?", (two,))):
+            with self.assertRaises(sqlite3.IntegrityError):
+                bad()
+        lid = s.add_link("h", 5, "p", "f", 1, "public_source", 60, None, bot_id=one)
+        with self.assertRaises(sqlite3.IntegrityError):
+            s.db.execute("UPDATE links SET bot_id = ? WHERE id = ?", (two, lid))
+        self.assertEqual((s.balance(one, 5), s.balance(two, 5)), (10, 0))
+
+    def test_previous_release_link_write_still_works(self):
+        s = fresh()
+        one = s.add_bot(100, 1001, "a", "x")
+        lid = s.add_link("h", 5, "p", "f", 1, "public_source", 60, None)
+        s.db.execute("UPDATE links SET bot_id = ?, chat_id = ? WHERE id = ?", (one, None, lid))
+        self.assertEqual(s.get_link("h")["bot_id"], one)
+
+
+class Settings(unittest.TestCase):
+    def test_validation_reset_and_history(self):
+        s = fresh()
+        self.assertEqual(s.limit("max_file_mb", a.CFG), a.CFG.max_file)
+        s.set_setting("max_file_mb", "20", 1)
+        self.assertEqual(s.limit("max_file_mb", a.CFG), 20 * MB)
+        for key, value in (("max_file_mb", "0"), ("max_concurrent", "11"), ("max_concurrent", "x"),
+                           ("open_public", "yes"), ("nope", "1")):
+            with self.assertRaises(core.UserError):
+                s.set_setting(key, value, 1)
+        s.set_setting("max_file_mb", "", 1)
+        self.assertEqual(s.limit("max_file_mb", a.CFG), a.CFG.max_file)
+        self.assertEqual([(r["old_value"], r["new_value"], r["actor"]) for r in s.q("SELECT * FROM settings_log")],
+                         [(None, "20", 1), ("20", "", 1)])
+
+
+class PanelLimits(unittest.IsolatedAsyncioTestCase):
+    async def test_link_ttl_uses_counts_and_size_follow_settings(self):
+        store = fresh()
+        with mock.patch.object(a, "STORE", store):
+            store.set_setting("public_ttl_hours", "2")
+            self.assertEqual((await base.run())["ttl"], 7200)
+            store.set_setting("private_ttl_minutes", "5")
+            store.set_setting("private_max_downloads", "7")
+            res = await base.run(private=True)
+            self.assertEqual((res["ttl"], res["max"]), (300, 7))
+            store.set_plan("free", "max_file_bytes", None)
+            store.set_setting("free_daily_mb", "0")
+            with self.assertRaisesRegex(a.UserError, "سهمیه"):
+                await base.run(uid=9)
+
+    async def test_concurrency_gate_follows_setting(self):
+        limit, peak, running = [1], [0], [0]
+        gate = a.Gate(lambda: limit[0])
+
+        async def work():
+            async with gate:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+                await asyncio.sleep(0.01)
+                running[0] -= 1
+
+        await asyncio.gather(*(work() for _ in range(4)))
+        self.assertEqual(peak[0], 1)
+        limit[0] = 3
+        await asyncio.gather(*(work() for _ in range(5)))
+        self.assertEqual((peak[0], gate.active), (3, 0))
+
+        holder = asyncio.create_task(work())
+        limit[0] = 1
+        await asyncio.sleep(0)
+        waiter = asyncio.create_task(work())
+        await asyncio.sleep(0)
+        waiter.cancel()  # لغو در صف نباید ظرفیت را بسوزاند
+        await holder
+        await asyncio.wait_for(work(), 1)
 
 
 class FakeTelegram(BaseRequest):
@@ -441,6 +572,14 @@ class BotFlow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await bots.start_child(1))
         await self.say(self.mother, 1, "/unban 1")
         self.assertIn(1, bots.CHILDREN)
+
+    async def test_settings_commands_are_owner_only_and_logged(self):
+        self.assertIn("✅", await self.say(self.mother, 1, "/set max_file_mb 50"))
+        self.assertIn("بازه", await self.say(self.mother, 1, "/set max_file_mb 999999"))
+        self.assertEqual(await self.say(self.mother, 5, "/set max_file_mb 1"), "")
+        self.assertIn("max_file_mb = 50 [1 تا 4096]", await self.say(self.mother, 1, "/settings"))
+        self.assertIn("max_file_mb: پیش‌فرض ← 50 · 1", await self.say(self.mother, 1, "/setlog"))
+        self.assertEqual(await self.say(self.mother, 5, "/setlog"), "")
 
     def test_log_redaction(self):
         record = logging.LogRecord("x", 40, "f", 1, "bad token %s", (CHILD_TOKEN,), None)

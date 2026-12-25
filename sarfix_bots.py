@@ -11,6 +11,7 @@ from telethon.errors import FloodWaitError, ChannelPrivateError, UsernameNotOccu
 import reader_setup_bot as rs
 import sarfix_core as core
 import sarfix_app as app_core
+import sarfix_settings as conf
 
 log = logging.getLogger("sarfix.bots")
 CFG, STORE = app_core.CFG, app_core.STORE
@@ -452,7 +453,7 @@ ADMIN_HELP = """/plans_admin · /addplan کد عنوان
 /pending · /ok_topup N · /no_topup N · /ok_wd N · /no_wd N
 /approve لینک‌یاشناسه‌ی‌کانال [شماره‌ربات] · /unapprove شناسه · /grants
 /allbots · /ban N · /unban N · /block کاربر · /unblock کاربر · /revoke لینک
-/set کلید مقدار · /settings · /broadcast مقصد [+دقیقه] متن · /backup
+/set کلید مقدار (بدون مقدار = پیش‌فرض) · /settings · /setlog · /broadcast مقصد [+دقیقه] متن · /backup
 Readerها: /readers /addreader /join"""
 
 
@@ -606,15 +607,34 @@ async def revoke_cmd(update, ctx):
 @admin
 async def set_cmd(update, ctx):
     parts = update.message.text.split(None, 2)
-    STORE.set_setting(parts[1], parts[2] if len(parts) > 2 else "")
+    STORE.set_setting(parts[1], parts[2] if len(parts) > 2 else "", rs.OWNER_ID)
     STORE.audit(rs.OWNER_ID, "set", parts[1])
     await update.message.reply_text("✅")
 
 
 @admin
 async def settings_cmd(update, ctx):
-    from sarfix_platform import DEFAULT_SETTINGS
-    await update.message.reply_text("\n".join(f"{k} = {STORE.setting(k)}" for k in DEFAULT_SETTINGS))
+    await update.message.reply_text(settings_text())
+
+
+@admin
+async def setlog_cmd(update, ctx):
+    rows = STORE.q("SELECT * FROM settings_log ORDER BY id DESC LIMIT 15")
+    await update.message.reply_text("\n".join(
+        f"{time.strftime('%m-%d %H:%M', time.gmtime(r['created_at']))} UTC · {r['key']}: "
+        f"{(r['old_value'] or 'پیش‌فرض')[:40]} ← {(r['new_value'] or 'پیش‌فرض')[:40]} · {r['actor']}"
+        for r in rows) or "تغییری ثبت نشده.")
+
+
+def settings_text():
+    lines = []
+    for key, spec in conf.SPECS.items():
+        value = STORE.setting(key)
+        if spec.env:
+            default = getattr(CFG, spec.env) / spec.unit
+            value = f"{value or f'{default:g}'}{'' if value else ' (پیش‌فرض)'} [{spec.low} تا {spec.high}]"
+        lines.append(f"{key} = {value[:200]}\n  {spec.description}")
+    return "\n".join(lines)[:4000]
 
 
 @admin
@@ -697,7 +717,7 @@ def add_handlers(application, bot_id):
             "ok_wd": decision("wd", True), "no_wd": decision("wd", False), "approve": approve_cmd,
             "unapprove": unapprove_cmd, "grants": grants_cmd, "allbots": allbots, "ban": ban(1), "unban": ban(0),
             "block": block(True), "unblock": block(False), "revoke": revoke_cmd, "set": set_cmd,
-            "settings": settings_cmd, "broadcast": broadcast_cmd, "backup": backup_cmd})
+            "settings": settings_cmd, "setlog": setlog_cmd, "broadcast": broadcast_cmd, "backup": backup_cmd})
         buttons[MYBOTS] = mybots
     for name, fn in commands.items():
         application.add_handler(CommandHandler(name, fn, filters=priv))

@@ -5,76 +5,13 @@ bot_id=0 ربات مادر است؛ ربات‌های فرزند شناسه‌ی
 import os, time, shutil, sqlite3
 from contextlib import contextmanager
 import sarfix_core as core
+import sarfix_migrations as migrations
+import sarfix_settings as conf
 
 ALL_BOTS = -1
 DAY = 86400
 
-# تنظیمات قابل‌تغییر از پنل (/set). مقدارها پیش‌فرض‌اند.
-DEFAULT_SETTINGS = {
-    "open_public": "",        # خالی = از متغیر OPEN_TO_PUBLIC
-    "cost_percent": "0",      # درصد هزینه‌ای که پیش از تقسیم سود کم می‌شود
-    "ref_levels": "",         # مثل 10,5 = سطح ۱ ده درصد، سطح ۲ پنج درصد. خالی = بدون پورسانت
-    "max_bots_per_user": "3",
-    "min_withdraw": "0",
-    "rate_per_minute": "20",
-    "payment_info": "",       # متن راهنمای واریز؛ تا خالی است شارژ کیف پول غیرفعال است
-    "support": "",
-    "currency": "تومان",
-}
-
 PLAN_FIELDS = {"title", "volume_bytes", "days", "price", "max_downloads", "max_file_bytes", "concurrency", "active"}
-
-MIGRATIONS = ["""
-ALTER TABLE links ADD COLUMN bot_id INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE links ADD COLUMN chat_id INTEGER;
-CREATE TABLE bots (id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, tg_id INTEGER NOT NULL UNIQUE,
-  username TEXT NOT NULL, token_enc TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
-  banned INTEGER NOT NULL DEFAULT 0, welcome TEXT, created_at INTEGER NOT NULL);
-CREATE TABLE users (bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL, referrer_id INTEGER,
-  created_at INTEGER NOT NULL, PRIMARY KEY (bot_id, user_id));
-CREATE TABLE blocks (bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (bot_id, user_id));
-CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE plans (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
-  volume_bytes INTEGER, days INTEGER, price INTEGER, max_downloads INTEGER, max_file_bytes INTEGER,
-  concurrency INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 0);
-INSERT INTO plans (code, title, active) VALUES ('free', 'رایگان', 1);
-INSERT INTO plans (code, title, volume_bytes) VALUES ('10g', '۱۰ گیگابایت', 10737418240),
-  ('20g', '۲۰ گیگابایت', 21474836480), ('50g', '۵۰ گیگابایت', 53687091200), ('100g', '۱۰۰ گیگابایت', 107374182400);
-CREATE TABLE bot_prices (bot_id INTEGER NOT NULL, plan_id INTEGER NOT NULL, price INTEGER NOT NULL,
-  PRIMARY KEY (bot_id, plan_id));
-CREATE TABLE ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
-  account TEXT NOT NULL CHECK (account IN ('wallet','earnings')), amount INTEGER NOT NULL, kind TEXT NOT NULL,
-  ref TEXT NOT NULL, idem TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
-CREATE INDEX ledger_owner ON ledger (bot_id, user_id, account);
-CREATE TRIGGER ledger_no_update BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
-CREATE TRIGGER ledger_no_delete BEFORE DELETE ON ledger BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
-CREATE TABLE topups (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
-  amount INTEGER NOT NULL, note TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL);
-CREATE TABLE subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
-  plan_id INTEGER NOT NULL, volume_bytes INTEGER NOT NULL, used_bytes INTEGER NOT NULL DEFAULT 0,
-  reserved_bytes INTEGER NOT NULL DEFAULT 0, max_downloads INTEGER, downloads INTEGER NOT NULL DEFAULT 0,
-  reserved_count INTEGER NOT NULL DEFAULT 0, max_file_bytes INTEGER, concurrency INTEGER NOT NULL DEFAULT 1,
-  expires_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active');
-CREATE TABLE purchases (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
-  plan_id INTEGER NOT NULL, price INTEGER NOT NULL, discount_code TEXT, sub_id INTEGER, idem TEXT NOT NULL UNIQUE,
-  status TEXT NOT NULL DEFAULT 'paid', created_at INTEGER NOT NULL);
-CREATE TABLE discounts (code TEXT PRIMARY KEY, percent INTEGER NOT NULL CHECK (percent BETWEEN 1 AND 100),
-  max_uses INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE withdrawals (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
-  amount INTEGER NOT NULL, destination TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL);
-CREATE TABLE grants (chat_id INTEGER NOT NULL, bot_id INTEGER NOT NULL, approved_by INTEGER NOT NULL,
-  created_at INTEGER NOT NULL, PRIMARY KEY (chat_id, bot_id));
-CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
-  day TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', free INTEGER NOT NULL DEFAULT 0,
-  bytes INTEGER NOT NULL DEFAULT 0, filename TEXT, created_at INTEGER NOT NULL);
-CREATE TABLE broadcasts (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, send_at INTEGER NOT NULL,
-  reported INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE deliveries (broadcast_id INTEGER NOT NULL, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY (broadcast_id, bot_id, user_id));
-CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, actor INTEGER NOT NULL, action TEXT NOT NULL,
-  detail TEXT NOT NULL, created_at INTEGER NOT NULL);
-"""]
-
 
 class Usage:
     """سهمیه‌ی رزروشده برای یک دانلود؛ دقیقاً یک بار commit یا release شود."""
@@ -86,21 +23,7 @@ class Usage:
 class Platform(core.Store):
     def __init__(self, path=":memory:"):
         super().__init__(path)
-        self._migrate(path)
-
-    def _migrate(self, path):
-        version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version < len(MIGRATIONS) and path != ":memory:" and self.db.execute("SELECT 1 FROM links LIMIT 1").fetchone():
-            copy = sqlite3.connect(f"{path}.before-v{len(MIGRATIONS)}")
-            self.db.backup(copy)
-            copy.close()
-        for number, script in enumerate(MIGRATIONS[version:], version + 1):
-            try:
-                self.db.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {number};\nCOMMIT;")
-            except Exception:
-                if self.db.in_transaction:
-                    self.db.execute("ROLLBACK")
-                raise
+        migrations.migrate(self.db, path)
 
     def q(self, sql, *args):
         return self.db.execute(sql, args).fetchall()
@@ -125,27 +48,29 @@ class Platform(core.Store):
     # ---------- تنظیمات، کاربران، مسدودی ----------
     def setting(self, key):
         row = self.one("SELECT value FROM settings WHERE key = ?", key)
-        return row["value"] if row else DEFAULT_SETTINGS[key]
+        return row["value"] if row else conf.SPECS[key].default
 
-    def set_setting(self, key, value):
-        if key not in DEFAULT_SETTINGS:
-            raise core.UserError("تنظیم ناشناخته")
-        value = str(value).strip()
-        if key == "ref_levels" and value:
-            levels = self._levels(value)
-            if any(p < 0 for p in levels) or sum(levels) > 100:
-                raise core.UserError("مجموع درصدها باید بین ۰ و ۱۰۰ باشد.")
-        if key in ("cost_percent", "max_bots_per_user", "min_withdraw", "rate_per_minute"):
-            if not value.isdigit() or (key == "cost_percent" and int(value) > 100):
-                raise core.UserError("عدد نامعتبر")
-        self.db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+    def set_setting(self, key, value, actor=0):
+        """مقدار خالی = برگشت به پیش‌فرض. هر تغییر با مقدار قبلی و تغییردهنده ثبت می‌شود."""
+        value = conf.validate(key, value)
+        with self.tx():
+            row = self.one("SELECT value FROM settings WHERE key = ?", key)
+            if value:
+                self.db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+            else:
+                self.db.execute("DELETE FROM settings WHERE key = ?", (key,))
+            self.db.execute("INSERT INTO settings_log (key, old_value, new_value, actor, created_at) VALUES (?,?,?,?,?)",
+                            (key, row["value"] if row else None, value, actor, int(time.time())))
+
+    def limit(self, key, cfg):
+        """محدودیت مؤثر در واحد پایه (بایت/ثانیه/تعداد): مقدار پنل، وگرنه متغیر محیطی."""
+        spec = conf.SPECS[key]
+        value = self.setting(key)
+        return int(value) * spec.unit if value else getattr(cfg, spec.env)
 
     @staticmethod
     def _levels(text):
-        try:
-            return [int(x) for x in text.split(",") if x.strip()]
-        except ValueError:
-            raise core.UserError("مثال درست: 10,5")
+        return conf.levels(text)
 
     def seen(self, bot_id, user_id, referrer_id=None):
         """معرف فقط در اولین ورود ثبت می‌شود؛ خود-معرفی و معرفِ ناشناس پذیرفته نیست."""
@@ -389,8 +314,8 @@ class Platform(core.Store):
 
     def free_limits(self, cfg):
         p = self.plan("free")
-        return (p["volume_bytes"] if p["volume_bytes"] is not None else cfg.free_daily,
-                p["max_file_bytes"] or cfg.max_file, p["max_downloads"])
+        return (p["volume_bytes"] if p["volume_bytes"] is not None else self.limit("free_daily_mb", cfg),
+                p["max_file_bytes"] or self.limit("max_file_mb", cfg), p["max_downloads"])
 
     def new_job(self, bot_id, user_id, day):
         return self.db.execute("INSERT INTO jobs (bot_id, user_id, day, created_at) VALUES (?,?,?,?)",
@@ -408,7 +333,7 @@ class Platform(core.Store):
         """اول اشتراک‌ها (نزدیک‌ترین انقضا)، وگرنه سهمیه‌ی رایگان روزانه (مشترک بین همه‌ی ربات‌ها،
         تا ساختن ربات فرزند سهمیه‌ی رایگان را تکثیر نکند). رزرو اتمیک است."""
         for s in self.active_subs(bot_id, user_id):
-            if size > (s["max_file_bytes"] or cfg.max_file):
+            if size > (s["max_file_bytes"] or self.limit("max_file_mb", cfg)):
                 continue
             if self.db.execute(
                     "UPDATE subscriptions SET reserved_bytes = reserved_bytes + :n, reserved_count = reserved_count + 1 "
